@@ -17,7 +17,13 @@ if __name__ == "__main__":
     img1.save("out/debug1.png")
     img2.save("out/debug2.png")
     t0 = time.perf_counter()
+    pre = t0
+    maxt = 0
     for _ in range(30):
+        maxt = max(maxt, time.perf_counter() - pre)
+        pre = time.perf_counter()
         grab()
     total = (time.perf_counter() - t0) * 1000
-    print(f"total time: {total} ms, average time: {total / 30:.2f} ms")
+    maxt = maxt * 1000
+    print(f"30帧总时间: {total:.2f} ms, 每帧平均: {total / 30:.2f} ms")
+    print(f"最慢的一帧: {maxt:.2f} ms")
