@@ -81,3 +81,51 @@
 - [ ] Chrome 全屏（F11）下客户区尺寸
 - [ ] DXGI 抓帧的实际耗时（装了 dxcam 之后）
 - [ ] opencv 装上之后的 `cv2.matchTemplate` 单次耗时
+
+---
+
+## Steam 客户端（2026-12-11 实测，已切换为这一套为准）
+
+| 项 | 值 |
+|---|---|
+| 进程名 | `Jantama_MahjongSoul.exe` |
+| 窗口标题 | `雀魂麻將`（繁体） |
+| 窗口类名 | `UnityWndClass` |
+| GetWindowRect | (33, 18) - (1971, 1116)，1938 × 1098 |
+| GetClientRect | 1920 × 1051 |
+| 客户区原点（物理） | (42, 56) |
+| 宽高比 | **1.8268**（16:9 = 1.7778） |
+| IsZoomed | False（不是最大化） |
+| 窗口样式 | 含 WS_CAPTION（有标题栏） |
+| 截图可行性 | OK，BitBlt 能抓到完整内容 |
+
+### ⚠️ 问题：窗口比屏幕还大
+
+屏幕 1920×1080，窗口客户区 1920×1051 位于 (42,56)，
+右边超出 42 像素、下边超出 27 像素。屏幕外的部分截出来是黑的。
+
+**影响**：牌局中自家手牌在最底部，可能被切掉。
+
+**对策**：游戏设置改成窗口模式 1280×720 或 1600×900（都要 16:9）。
+选 1280×720 还有一个额外好处：resize 到归一化尺寸是 **1:1**，零重采样损失。
+
+### DPI API 的归属（踩过的坑）
+
+```
+user32    SetProcessDpiAwarenessContext    -> 存在
+user32    SetProcessDPIAware               -> 存在
+kernel32  SetProcessDpiAwarenessContext    -> 不存在
+kernel32  SetProcessDPIAware               -> 不存在
+```
+
+两个都在 `user32.dll`。写成 `kernel32` 会让 AttributeError 被 except 吞掉，
+进程静默保持 DPI unaware，坐标差 1.25 倍且不报错。
+
+### 采集限制（复现过两次）
+
+BitBlt 抓的是"屏幕当前显示的东西"，不是"目标窗口的东西"。
+
+- 第一次验收：雀魂被 DSH 窗口挡住 → 抓到的图是 DSH 窗口（截图里是对话界面）
+- 第二次验收：把雀魂切到前台 → 抓到的图是正确的雀魂大厅
+
+**结论**：验收/调试时必须让雀魂在最前面。想要后台抓帧得换 DXGI（W11）。
