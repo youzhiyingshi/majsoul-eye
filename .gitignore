@@ -1,0 +1,24 @@
+# 截图和训练样本都太大，不进版本库
+out/
+*.png
+*.jpg
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# 模型权重（几百 MB，单独管理）
+*.pth
+*.onnx
+*.pt
+models/
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
