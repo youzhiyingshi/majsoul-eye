@@ -1,7 +1,12 @@
 # 截图和训练样本都太大，不进版本库
 out/
+probe/
 *.png
 *.jpg
+*.npz
+
+# 第三方向不过系统 Python 装（沙箱/权限原因），放仓库内，不进版本库
+.vendor/
 
 # Python
 __pycache__/

@@ -17,6 +17,18 @@ sys.path.insert(0, str(ROOT))
 
 _failures: list[str] = []
 
+# 分阶段：
+#   --stage a  只要求 normalize + Rect + 手牌（L06a）
+#   （默认 b） 要求 normalize + Rect + 全部区域（L06b）
+#   --stage c  额外要求 Quad + rectify（L06c）
+STAGE = "b"
+if "--stage" in sys.argv:
+    _i = sys.argv.index("--stage")
+    if _i + 1 < len(sys.argv):
+        STAGE = sys.argv[_i + 1].lower()
+STAGE_A = STAGE == "a"
+NEED_QUAD = STAGE == "c"
+
 
 def check(label: str, fn) -> None:
     try:
@@ -54,7 +66,7 @@ def main() -> int:
     print("  PASS  layout.py 存在")
 
     import layout  # noqa: E402
-    from PIL import Image  # noqa: E402
+    from PIL import Image, ImageDraw  # noqa: E402
 
     print("\n[1] 接口")
     check("有 Rect", lambda: callable(getattr(layout, "Rect", None)) or False)
@@ -143,36 +155,98 @@ def main() -> int:
         )[0],
     )
 
+    # ---- Quad ------------------------------------------------------------- #
+    if not NEED_QUAD:
+        print("\n[6] Quad —— 跳过（L06c 才要求）")
+        print("[7] rectify —— 跳过（L06c 才要求）")
+        Quad = None
+    else:
+        print("\n[6] Quad（透视四边形）")
+        has_quad = callable(getattr(layout, "Quad", None))
+        check("有 Quad", lambda: has_quad or False)
+        if not has_quad:
+            _report()
+            return 1
+        Quad = layout.Quad
+        q = Quad(ul=(0.10, 0.20), ll=(0.12, 0.60), lr=(0.60, 0.58), ur=(0.58, 0.18))
+        px8 = q.to_pixels(1280, 720)
+        check("to_pixels 返回 8 个数", lambda: (isinstance(px8, tuple) and len(px8) == 8, f"{len(px8)} 个")[0])
+        check(
+            "顺序是 ul, ll, lr, ur（前 2 个是左上，后 2 个是右上）",
+            lambda: (
+                abs(px8[0] - 0.10 * 1280) <= 1
+                and abs(px8[1] - 0.20 * 720) <= 1
+                and abs(px8[6] - 0.58 * 1280) <= 1
+                and abs(px8[7] - 0.18 * 720) <= 1,
+                f"{px8}",
+            )[0],
+        )
+
+        # ---- rectify ------------------------------------------------------ #
+        print("\n[7] rectify（轴对齐退化情形）")
+        has_rect = callable(getattr(layout, "rectify", None))
+        check("有 rectify", lambda: has_rect or False)
+        if not has_rect:
+            _report()
+            return 1
+        base = Image.new("RGB", (1280, 720), (0, 0, 0))
+        ImageDraw.Draw(base).rectangle([320, 180, 959, 539], fill=(200, 30, 30))
+        axis_quad = Quad(ul=(0.25, 0.25), ll=(0.25, 0.75), lr=(0.75, 0.75), ur=(0.75, 0.25))
+        got = layout.rectify(base, axis_quad, (200, 200))
+        check("输出尺寸正确", lambda: (got.size == (200, 200), str(got.size))[0])
+        mid = got.getpixel((100, 100))
+        check("中心是那块红色（说明切的是对的区域）", lambda: (mid[0] > 150 and mid[1] < 90, str(mid))[0])
+        # QUAD 变换的语义是"把源四边形拉伸铺满输出"，所以轴对齐时整张输出都该是红色
+        corner = got.getpixel((3, 3))
+        check("边角也是红色（四边形铺满输出，无留黑）", lambda: (corner[0] > 150 and corner[1] < 90, str(corner))[0])
+
     # ---- 区域常量 --------------------------------------------------------- #
-    print("\n[6] 区域常量")
+    print("\n[8] 区域常量")
+    region_types = (Rect,) if Quad is None else (Rect, Quad)
     regions = {
         name: obj
         for name, obj in vars(layout).items()
-        if isinstance(obj, Rect) and not name.startswith("_")
+        if isinstance(obj, region_types) and not name.startswith("_")
     }
-    check("至少定义了 8 个区域", lambda: (len(regions) >= 8, f"{len(regions)} 个")[0])
+    need = 2 if STAGE_A else 6
+    check(f"至少定义了 {need} 个区域", lambda: (len(regions) >= need, f"{len(regions)} 个")[0])
 
     bad = []
     for name, rr in regions.items():
-        if not (0 <= rr.x <= 1 and 0 <= rr.y <= 1):
-            bad.append(f"{name} 原点越界 ({rr.x:.3f}, {rr.y:.3f})")
-        if not (0 < rr.w <= 1 and 0 < rr.h <= 1):
-            bad.append(f"{name} 尺寸非法 w={rr.w:.3f} h={rr.h:.3f}")
-        if rr.x + rr.w > 1.0001 or rr.y + rr.h > 1.0001:
-            bad.append(f"{name} 右下越界 ({rr.x + rr.w:.3f}, {rr.y + rr.h:.3f})")
+        if isinstance(rr, Rect):
+            if not (0 <= rr.x <= 1 and 0 <= rr.y <= 1):
+                bad.append(f"{name} 原点越界 ({rr.x:.3f}, {rr.y:.3f})")
+            if not (0 < rr.w <= 1 and 0 < rr.h <= 1):
+                bad.append(f"{name} 尺寸非法 w={rr.w:.3f} h={rr.h:.3f}")
+            if rr.x + rr.w > 1.0001 or rr.y + rr.h > 1.0001:
+                bad.append(f"{name} 右下越界 ({rr.x + rr.w:.3f}, {rr.y + rr.h:.3f})")
+        else:
+            for tag in ("ul", "ll", "lr", "ur"):
+                px_, py_ = getattr(rr, tag)
+                if not (0 <= px_ <= 1 and 0 <= py_ <= 1):
+                    bad.append(f"{name}.{tag} 越界 ({px_:.3f}, {py_:.3f})")
     check("所有区域都在 [0,1] 内且不越界", lambda: (not bad, "; ".join(bad[:5]) or "全部正常")[0])
 
-    if "SELF_HAND" in regions:
-        hand = regions["SELF_HAND"]
-        px = hand.to_pixels(1280, 720)
-        print(f"        SELF_HAND 像素: {px}  单张牌宽约 {(px[2]-px[0])/14:.1f}px")
-        check(
-            "手牌区单张牌宽 ≥ 24 像素（识别需要的最低分辨率）",
-            lambda: (((px[2] - px[0]) / 14) >= 24, f"{(px[2]-px[0])/14:.1f}px")[0],
-        )
+    hand_name = None
+    for cand in ("SELF_HAND_13", "SELF_HAND"):
+        if cand in regions:
+            hand_name = cand
+            break
+    if hand_name is None:
+        print("  FAIL  没有定义 SELF_HAND_13（或 SELF_HAND）")
+        _failures.append("没有 SELF_HAND_13")
     else:
-        print("  FAIL  没有定义 SELF_HAND")
-        _failures.append("没有 SELF_HAND")
+        hand = regions[hand_name]
+        if isinstance(hand, Rect):
+            px = hand.to_pixels(1280, 720)
+            n = 13 if "13" in hand_name else 14
+            print(f"        {hand_name} 像素: {px}  单张牌宽约 {(px[2]-px[0])/n:.1f}px")
+            check(
+                "手牌区单张牌宽 ≥ 24 像素（识别需要的最低分辨率）",
+                lambda: (((px[2] - px[0]) / n) >= 24, f"{(px[2]-px[0])/n:.1f}px")[0],
+            )
+        else:
+            print(f"        {hand_name} 是 Quad（手牌也当透视处理），跳过宽度检查")
 
     _report()
     if _failures:

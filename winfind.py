@@ -150,9 +150,11 @@ def find_majsoul() -> Window | None:
     for w in windows:
         if w.process.lower() == "Jantama_MahjongSoul.exe".lower():
             return w
-    # 兜底：标题包含雀魂
+    # 兜底：标题就是雀魂（注意别匹配到浏览器里标题带"雀魂"的网页，
+    # 实测 DSH 自己的标签页标题就叫「雀魂事件流视觉识别 …」，一匹配就把浏览器抓成雀魂了）
     for w in windows:
-        if "雀魂" in w.title:
+        t = w.title.strip()
+        if t.startswith("雀魂") and len(t) <= 14 and "Chromium" not in t and "Chrome" not in w.class_name:
             return w
     return None
 

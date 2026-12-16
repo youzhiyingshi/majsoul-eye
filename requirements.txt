@@ -6,7 +6,8 @@ pillow>=11.0
 # opencv-python>=4.10
 
 # ---- M3：AI 推理 ----
-# torch>=2.5
+# 牌面 CNN 训练/推理需要；CPU 轮子即可
+torch>=2.5
 # onnxruntime>=1.20        # 已装
 
 # ---- M4：悬浮窗 ----
