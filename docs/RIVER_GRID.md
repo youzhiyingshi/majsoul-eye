@@ -3,8 +3,8 @@
 入口：
 
 ```powershell
-python tools\river_grid.py --img out\shot14.png
-python tools\river_grid.py --img out\river_grid\frames\frame_100.png
+python scripts\river_grid.py --img out\shot14.png
+python scripts\river_grid.py --img out\river_grid\frames\frame_100.png
 ```
 
 ## 流程
@@ -44,7 +44,7 @@ python tools\river_grid.py --img out\river_grid\frames\frame_100.png
 
 ## 已修的两个识别错误
 
-1. `material/` 的数字字牌按中文顺序：`5z=中、6z=發、7z=白`。
+1. `assets/tiles/` 的数字字牌按中文顺序：`5z=中、6z=發、7z=白`。
    之前映射成 `5z=P、7z=C`，把红龙和白龙的模板标签对调了，已修正为
    `5z=C、7z=P`。
 2. 对家牌河的牌面是上下颠倒的，拍平后不旋转直接分类会认错，已加 180°。
@@ -83,11 +83,11 @@ python tools\river_grid.py --img out\river_grid\frames\frame_100.png
 模板分类器只是基线。现在已加入 37 类小 CNN：
 
 ```powershell
-python tools\train_tile_cnn.py --samples 250 --epochs 15
-python tools\river_grid.py --img out\shot14.png
+python scripts\train_tile_cnn.py --samples 250 --epochs 15
+python scripts\river_grid.py --img out\shot14.png
 ```
 
-- 训练数据：`material/` 的 37 张牌面，每类 250 张合成图（随机缩放、
+- 训练数据：`assets/tiles/` 的 37 张牌面，每类 250 张合成图（随机缩放、
   旋转、背景、亮度/对比度、模糊、JPEG、噪声、牌脚、轻微裁边）。
 - 结构：4 层 3×3 卷积 + BatchNorm + ReLU + 全局池化，输入 64×64。
 - 权重：`models/tile_cls.pt`（默认自动加载；`--templates-only` 可回退模板）。
@@ -101,7 +101,7 @@ python tools\river_grid.py --img out\shot14.png
 | shot12 | 13 → **3** | 0.563 → **0.859** |
 
 `out/river_grid/shot14_cnn`、`shot12_cnn` 是 CNN 的核对图。
-真实牌上的肉眼复核和回归用例见 `tests/t10_tile_cnn.py`。
+真实牌上的肉眼复核和回归用例见 `tests/test_tile_cnn.py`。
 
 ## 当前限制 / 下一步
 

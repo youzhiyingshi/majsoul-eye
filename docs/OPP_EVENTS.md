@@ -3,9 +3,9 @@
 按用户描述的逻辑重做，入口：
 
 ```powershell
-python tools\probe_opp.py --seconds 150 --delay 20
-python tools\opp_wall.py --dir probe\opp_<时间戳> --seats-diag
-python tools\opp_wall.py --dir probe\opp_<时间戳> --json out\events.json
+python scripts\probe_opp.py --seconds 150 --delay 20
+python scripts\opp_wall.py --dir probe\opp_<时间戳> --seats-diag
+python scripts\opp_wall.py --dir probe\opp_<时间戳> --json out\events.json
 ```
 
 ## 流程
@@ -67,7 +67,7 @@ python tools\opp_wall.py --dir probe\opp_<时间戳> --json out\events.json
 
 ## 采集端改动
 
-`tools/probe_opp.py` 默认**每帧都采**三家手牌 profile（`--hand-skip 0`）。
+`scripts/probe_opp.py` 默认**每帧都采**三家手牌 profile（`--hand-skip 0`）。
 旧实现只在余数/牌河变化帧采一次，动画中间态全部丢失，离线拿重复旧曲线做前后
 差分必然误判。`--hand-skip N` 仅用于临时省性能，正常调试别开。
 余数签名框改为窗口相对坐标（窗口不在 (0,0) 时也能正确采）。

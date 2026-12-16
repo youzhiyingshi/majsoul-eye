@@ -1,104 +1,114 @@
 # majsoul-eye
 
-雀魂（Mahjong Soul）牌局视觉识别 + 本地 AI 实时决策建议。
+雀魂（Mahjong Soul）牌局视觉识别项目：从屏幕/录像中重建可见牌局信息，最终为本地 Mortal 推理提供 mjai 事件流。
 
-用屏幕截图看牌局，自己重建局面，交给本地跑的 Mortal 类模型算，把建议画回屏幕上。
-不注入进程、不读内存、不碰网络协议——**纯视觉**。
+当前阶段不读取游戏内存、不注入进程，只做屏幕视觉识别。
 
----
+## 当前已实现
 
-## 怎么学
+- 窗口定位与截图：`majsoul_eye.capture`
+- 局面区域切图：`majsoul_eye.vision.extract`
+- 固定槽位牌河识别：`majsoul_eye.vision.river_grid`
+  - 四家牌河 6×4 固定网格
+  - 立直横置牌检测与转正
+  - 37 类牌面 CNN（含赤五）
+- 别家摸牌/打牌/摸切/手切/副露事件：`majsoul_eye.state.opp_events`
+  - 跳过牌河动画误判
+  - 跨座位像素候选去重
+- 训练与验收脚本：`scripts/train_tile_cnn.py`、`tests/`
 
-**代码由你自己写。** 这个仓库里有两类东西：讲义和验收脚本（我写），
-以及参考实现（写完再看）。
+## 目录
 
-1. 打开 [lessons/README.md](lessons/README.md) 看课程契约和课表
-2. 从 [lessons/L01_screenshot.md](lessons/L01_screenshot.md) 开始
-3. 每课写完跑 `python tests/tNN_*.py`，全绿才往下走
+```text
+majsoul_eye/
+├─ capture/       窗口、截图
+├─ vision/        layout、detect、extract、tiles、tile_cls、river_grid
+├─ state/         opp_motion、opp_events
+├─ research/      尚未接入主链路的几何代码
+└─ paths.py       共享路径
 
----
-
-## 目录结构
-
-```
-majsoul-eye/
-├── screenshot.py      ← L01 你要写的（现在还不存在）
-├── lessons/           讲义
-│   ├── README.md      课程契约 + 课表
-│   └── L01_screenshot.md
-├── tests/             验收脚本（别改）
-│   └── t01_screenshot.py
-├── reference/         参考答案（写完再看！）
-│   ├── majsoul/
-│   │   ├── win32.py       Win32 窗口查询
-│   │   ├── capture.py     Frame / Capture / FpsMeter
-│   │   └── geometry.py    归一化坐标 + 雀魂布局常量
-│   ├── step0_capture.py   完整环境验证
-│   ├── step1_live.py      完整实时预览（L05 的参考答案）
-│   └── screenshot_answer.py   L01 答案
-├── docs/
-│   ├── ROADMAP.md     12 周施工计划
-│   └── CPP2PY.md      C++ 程序员学 Python 的最小路径
-├── out/               你的截图输出（已被 git 忽略）
-└── requirements.txt
+scripts/          活跃命令行工具
+scripts/calibration/  ROI 标定辅助工具
+assets/tiles/     37 张牌面素材
+models/           训练好的权重（不进入 git）
+tests/            当前回归测试
+docs/             当前文档；历史方案在 docs/archive/
+data/             本地视频、标定截图（不进入 git）
+out/ probe/        本地采集/识别输出（不进入 git）
 ```
 
-`reference/step1_live.py` 现在就能跑，用来偷看"目标是长什么样"：
+## 快速开始
+
+### 1. 切一张当前画面
 
 ```powershell
-cd reference
-python step1_live.py --duration 10
+python scripts\run.py
+python scripts\run.py --img out\shot14.png
 ```
 
-（但它 import 的是 `majsoul` 包，所以要在 `reference/` 目录下跑。）
+输出默认在 `out/extract/` 或项目根 `extract/`。
 
----
+### 2. 识别四家牌河
 
-## 三条不可违反的设计约束
+```powershell
+python scripts\river_grid.py --img out\shot14.png
+```
 
-**1. 坐标永远归一化。**
-所有 ROI 用 0..1 的比例，代码里不出现任何像素数字。
-雀魂窗口会被拖动、分辨率会变、用户可能开 125% 缩放——写死像素的项目活不过一个月。
+默认输出到 `out/river_grid/<图像名>/`，包含：
 
-**2. 识别层不认识"牌局"，只认识"像素块"。**
-`capture.py` 不知道什么是手牌，`geometry.py` 不知道什么是牌。
-识别和局面重建是两件事，混在一起以后没法单独测。
+- `canvas_<seat>.png`：拍平画布和槽位框
+- `sheet_<seat>.png`：按弃牌顺序排好的核对图
+- `summary.json`：占用率、top-k、置信度、`sideways`
 
-**3. 每个模块都要能单独跑、单独验。**
-`python -m majsoul.geometry` 能打印坐标，`step1_live.py` 能看采集，
-M1 之后会有 `tools/check_tiles.py` 单独验牌面识别精度。
-不能单独验证的模块 = 出了问题没法定位。
+不加载模型时回退模板匹配：
 
----
+```powershell
+python scripts\river_grid.py --img out\shot14.png --templates-only
+```
 
-## 施工纪律（新手最容易违反的五条）
+### 3. 训练牌面 CNN
 
-1. **每一步都要有一个能看见的结果。** 写两天没跑过的东西，第三天一定不知道哪错了。
-2. **先写验证方法，再写功能。** "怎么知道它对了" 比 "怎么让它对" 更重要。
-3. **一次只改一个变量。** 改了三处然后好了，你并不知道是哪处起的作用。
-4. **把出错样本存下来。** 识别错的那一帧自动存到 `out/fail/`，攒够 200 张后你会感谢自己。
-5. **用 git，每个里程碑打 tag。** `git tag m0-done`，回退成本从 3 小时变成 3 秒。
+```powershell
+python scripts\train_tile_cnn.py --samples 250 --epochs 15
+```
 
----
+权重默认保存到 `models/tile_cls.pt`。训练数据由 `assets/tiles/` 的牌面素材做几何/亮度/模糊增广生成。
+
+### 4. 离线回放录像生成别家事件
+
+```powershell
+python scripts\probe_video.py --video "data\videos\雀魂麻將 2026-12-15 02-34-35 - Trim.mp4"
+python scripts\opp_wall.py --dir probe\vid_1234b
+python scripts\opp_review_sheets.py --dir probe\vid_1234b --out out\review_vid_1234b_cnn
+```
+
+## 测试
+
+```powershell
+python tests\test_opp_events.py
+python tests\test_river_grid.py
+python tests\test_tile_cnn.py
+```
+
+## 文档
+
+- [牌河固定槽位与 CNN](docs/RIVER_GRID.md)
+- [别家事件流](docs/OPP_EVENTS.md)
+- [手牌动画实测](docs/ANIM.md)
+- [历史方案](docs/archive/)
+
+## 当前限制
+
+- 别家事件流已经可用，但还没有完整接通自家事件、场况 OCR、立直/和牌/流局和 mjai 导出。
+- 牌河 CNN 的真实局准确率还需要更多标注样本验证；低置信度槽位在核对图里标 `?`。
+- 第四排槽位目前是从三排行距外推，极端长局需要用真实录像再校准。
+- 模型推理当前依赖 PyTorch；后续可以导出 ONNX 去掉运行时依赖。
 
 ## 环境
 
-- Python 3.13（本机 `D:\python\python.exe`）
-- 已装：numpy 2.2.5 / pillow 11.2.1 / onnxruntime 1.31.1
-- 待装：opencv-python（M1）、torch（M3）、PySide6（M4）
-- 显卡：RTX 4070 Laptop 8GB（推理够用，微调模型也够）
-
-装依赖：
-
-```bash
-python -m pip install -r requirements.txt
-# 国内网络慢：加 -i https://pypi.tuna.tsinghua.edu.cn/simple
+```powershell
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
----
-
-## 已知限制
-
-- **BitBlt 抓不到被遮挡的窗口。** 雀魂必须在前台可见。要后台抓帧得换 DXGI/WGC。
-- **客户区必须 16:9。** 非 16:9 时归一化坐标会拉伸失真，`step0_capture.py` 会警告。
-- **只支持四麻。** 三麻布局和规则都不同，后面单独处理。
+项目使用 Python 3.13；Windows 上截图依赖 `ctypes`/GDI，其他系统需要替换采集层。
