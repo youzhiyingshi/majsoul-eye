@@ -1,0 +1,28 @@
+{
+  "round": {
+    "bakaze": "E",
+    "kyoku": 1,
+    "honba": 0,
+    "kyotaku": 0,
+    "oya": 0,
+    "scores": [25000, 25000, 25000, 25000],
+    "dora_marker": "9m",
+    "tehais": [
+      ["1m", "4m", "7m", "2p", "5p", "8p", "3s", "6s", "9s", "E", "S", "W", "N"],
+      ["?", "?", "?", "?", "?", "?", "?", "?", "?", "?", "?", "?", "?"],
+      ["?", "?", "?", "?", "?", "?", "?", "?", "?", "?", "?", "?", "?"],
+      ["?", "?", "?", "?", "?", "?", "?", "?", "?", "?", "?", "?", "?"]
+    ]
+  },
+  "events": [
+    {"kind": "tsumo", "actor": 0, "t": 1.0, "pai": "1p", "conf": 0.98},
+    {"kind": "dahai", "actor": 0, "t": 2.1, "pai": "N", "tsumogiri": false, "conf": 0.97},
+    {"kind": "tsumo", "actor": 1, "t": 2.6, "pai": "?", "conf": 0.8},
+    {"kind": "dahai", "actor": 1, "t": 3.3, "pai": "9m", "tsumogiri": true, "conf": 0.96},
+    {"kind": "tsumo", "actor": 2, "t": 3.9, "pai": "?", "conf": 0.8},
+    {"kind": "dahai", "actor": 2, "t": 4.7, "pai": "N", "tsumogiri": false, "conf": 0.96},
+    {"kind": "tsumo", "actor": 3, "t": 5.2, "pai": "?", "conf": 0.8},
+    {"kind": "dahai", "actor": 3, "t": 6.0, "pai": "1p", "tsumogiri": false, "conf": 0.95},
+    {"kind": "tsumo", "actor": 0, "t": 6.4, "pai": "9p", "conf": 0.98}
+  ]
+}

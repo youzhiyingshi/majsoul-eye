@@ -6,5 +6,10 @@ __all__ = [
     "extract",
     "tiles",
     "tile_cls",
+    "classifier",
     "river_grid",
+    "own_hand",
+    "field_reader",
+    "meld_reader",
+    "dora_reader",
 ]

@@ -95,6 +95,20 @@ def main() -> int:
               lambda: counts == {"self": 14, "top": 14, "left": 15, "right": 15})
         print(f"        实际：{counts}")
 
+    riichi = ROOT / "tests" / "fixtures" / "real_riichi_3s_467.jpg"
+    if riichi.exists():
+        from majsoul_eye.vision.classifier import load_classifier
+
+        _canvas, rslots = RG.read_river_slots(
+            Image.open(riichi).convert("RGB"), "right",
+            classifier=load_classifier())
+        riichi_slot = rslots[7]
+        check("真实横置立直牌识别为 3s 且标记 sideways",
+              lambda: riichi_slot.label == "3s"
+              and riichi_slot.sideways and riichi_slot.score >= 0.55)
+    else:
+        print("  SKIP  缺少 tests/fixtures/real_riichi_3s_467.jpg")
+
     print("=" * 72)
     if _failures:
         print("FAIL：" + "；".join(_failures))

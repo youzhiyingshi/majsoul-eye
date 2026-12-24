@@ -787,6 +787,41 @@ class QuadRow:
         return ((m[self.my, self.mx] & self.valid) * 255).astype(np.uint8)
 
 
+def hand_box_from_row(row: "QuadRow", lo: float, hi: float,
+                      frame_w: int, frame_h: int, pad: int = 2):
+    """把手牌区的 u 区间 [lo, hi] 映射回屏幕像素包围盒。
+
+    副露区是标定的最大范围，与当前手牌区重叠；实时处理副露快照时必须把
+    当前手牌的范围剔除，否则手牌牌背/白边会被当成新增副露牌。这里不重新
+    做视觉识别，直接用 OpponentStreamTracker 已经确认的手牌稳定块
+    (block_lo/block_hi) 做逆透视映射，返回 ``vision.detect.Box`` 或 None。
+    """
+    if not (hi > lo) or hi - lo < 4:
+        return None
+    try:
+        Hinv = np.linalg.inv(row.H)
+    except Exception:
+        return None
+    pts = []
+    for u in (float(lo), float(hi)):
+        for v in (0.0, float(row.h)):
+            q = Hinv @ np.array([u, v, 1.0])
+            if abs(q[2]) < 1e-9:
+                continue
+            pts.append((q[0] / q[2], q[1] / q[2]))
+    if not pts:
+        return None
+    x0 = max(0, int(np.floor(min(x for x, _ in pts))) - pad)
+    y0 = max(0, int(np.floor(min(y for _, y in pts))) - pad)
+    x1 = min(int(frame_w), int(np.ceil(max(x for x, _ in pts))) + pad)
+    y1 = min(int(frame_h), int(np.ceil(max(y for _, y in pts))) + pad)
+    if x1 - x0 < 3 or y1 - y0 < 3:
+        return None
+    from ..vision.detect import Box
+
+    return Box(x0, y0, x1, y1)
+
+
 def warm_mask(r, g, b) -> np.ndarray:
     """牌背掩码（暖色、饱和）。两套皮肤都覆盖：
 

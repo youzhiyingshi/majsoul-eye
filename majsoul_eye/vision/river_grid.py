@@ -83,8 +83,15 @@ OCCUPANCY_MIN = 0.35
 LOW_CONF = 0.55
 
 #: 只有正常竖牌识别不稳时，才检查是否其实是立直横置牌。
-SIDEWAYS_CHECK_BELOW = 0.70
-SIDEWAYS_MIN_SCORE = 0.80
+SIDEWAYS_CHECK_BELOW = 0.95
+SIDEWAYS_MIN_SCORE = 0.55
+
+#: 牌河区域缓存的缩略图尺寸和允许的平均像素差。视频压缩噪声远低于此值，
+#: 而新增/被鸣走的牌会让该区域的缩略图产生明显差异。
+_SIG_SIZE = (24, 24)
+# 一格牌河牌的占/空差异在签名上约 1.0~1.3；阈值必须低于它，否则遮挡帧
+# 的回读结果会被缓存黏住，随后恢复时被跟踪器当成“同一槽位又打出一张”。
+_SIG_MAX_MAD = 0.5
 
 
 @dataclass
@@ -98,6 +105,7 @@ class RiverSlot:
     occupancy: float
     ranked: list[tuple[str, float]] = None
     sideways: bool = False
+    upright_image: Image.Image | None = None
 
     @property
     def occupied(self) -> bool:
@@ -122,6 +130,17 @@ class RiverSlot:
 
 def canonical_size(seat: str) -> tuple[int, int]:
     return CANON_W, CANON_H
+
+
+def _river_signature(img: Image.Image, seat: str) -> np.ndarray:
+    """牌河区域的低分辨率灰度指纹，用于判断这一家牌河画面是否变化。"""
+    area = getattr(layout, f"{seat.upper()}_RIVER_AREA")
+    x0, y0, x1, y1 = area.as_rect().to_pixels(*img.size)
+    crop = img.crop((max(0, x0), max(0, y0),
+                     min(img.width, x1), min(img.height, y1)))
+    return np.asarray(
+        crop.convert("L").resize(_SIG_SIZE, Image.Resampling.BILINEAR),
+        dtype=np.int16)
 
 
 def rectify_river(img: Image.Image, seat: str) -> Image.Image:
@@ -192,6 +211,72 @@ def slot_occupancy(crop: Image.Image) -> float:
     return float(tile_face_mask(crop).mean())
 
 
+def highlight_mask(a: np.ndarray) -> np.ndarray:
+    """鼠标悬停时，同名牌的浅蓝色牌面。输入为有符号 RGB 数组。"""
+    r, g, b = a[..., 0], a[..., 1], a[..., 2]
+    return ((r > 109) & (g > 143) & (b > 171)
+            & (b - r > 55) & (b - r < 88)
+            & (g - r > 35) & (g - r < 56))
+
+
+def _restore_highlight(crop: Image.Image) -> Image.Image | None:
+    """只在原本判空的格内检查。"""
+    a = np.asarray(crop, dtype=np.int16)
+    if highlight_mask(a).mean() < 0.28:
+        return None
+    # 实测高亮牌面约 (134, 182, 209)，还原至普通牌面的中性灰白。
+    return Image.fromarray(np.clip(a * (1.64, 1.21, 1.05), 0, 255).astype(np.uint8))
+
+
+def has_four_dots(crop: Image.Image) -> bool:
+    """透视压缩的四筒。四个黑色圆环应大小相近，两行两列且中心留白。"""
+    a = np.asarray(crop.convert("L"))
+    h, w = a.shape
+    for threshold in (110, 130):
+        dots = []
+        for x0, y0, x1, y1, area in _components(a < threshold):
+            if (0.14*w <= x1-x0 <= 0.40*w and 0.13*h <= y1-y0 <= 0.38*h
+                    and area >= w*h*0.014):
+                dots.append(((x0+x1)/2, (y0+y1)/2, area))
+        if len(dots) != 4:
+            continue
+        dots.sort(key=lambda v: v[1])
+        tl, tr = sorted(dots[:2])
+        bl, br = sorted(dots[2:])
+        if (min(d[2] for d in dots) < 0.50*max(d[2] for d in dots)
+                or max(abs(tl[1]-tr[1]), abs(bl[1]-br[1])) > h*0.08
+                or min(bl[1]-tl[1], br[1]-tr[1]) < h*0.20
+                or min(tr[0]-tl[0], br[0]-bl[0]) < w*0.22
+                or max(abs(tl[0]-bl[0]), abs(tr[0]-br[0])) > w*0.16):
+            continue
+        x, y = (round(sum(d[k] for d in dots)/4) for k in (0, 1))
+        if a[y-h//16:y+h//16, x-w//16:x+w//16].mean() > 165:
+            return True
+    return False
+
+
+def _two_wide_dot_rows(crop: Image.Image, threshold: int = 125) -> bool:
+    """四筒上下两排各有两个并排的圆点。"""
+    ink = np.asarray(crop.convert("L")) < threshold
+    h, w = ink.shape
+    ink[:h // 8] = False
+    ink[-(h // 8):] = False
+    ink[:, ink.sum(axis=0) > h * 0.55] = False  # 排除牌边
+    for band in (ink[:int(h * 0.45)], ink[int(h * 0.55):]):
+        if np.count_nonzero(band.sum(axis=0) > h * 0.065) < w * 0.56:
+            return False
+    return ink[int(h * 0.44):int(h * 0.56)].mean() < 0.12
+
+
+def _glowing_tile_edge(crop: Image.Image) -> bool:
+    """侧家出牌特效溢入空槽，槽中仍露出前一张贯穿上下的橙色牌脚。"""
+    a = np.asarray(crop, dtype=np.int16)
+    w = crop.width
+    r, g, b = a[:, w // 4:3 * w // 4].transpose(2, 0, 1)
+    edge = (r > 160) & (r - g > 25) & (g - b > 50)
+    return np.count_nonzero(edge.mean(axis=0) > 0.7) >= 3
+
+
 def _components(mask: np.ndarray) -> list[tuple[int, int, int, int, int]]:
     """4 邻域连通域，返回 (x0, y0, x1, y1, 像素数)。"""
     h, w = mask.shape
@@ -250,6 +335,10 @@ def sideways_crop(canvas: Image.Image, seat: str, col: int, row: int):
         if area < ww * wh * 0.06:
             continue
         bw, bh = x1 - x0, y1 - y0
+        # 可鸣牌的发光边框会连接相邻牌，几乎铺满整个加宽窗口。
+        # 真横牌的短边明显小于竖牌高度。
+        if bw >= ww * 0.85 and bh >= wh * 0.88:
+            continue
         bx, by = (x0 + x1) / 2, (y0 + y1) / 2
         if abs(bx - ww / 2) > ww * 0.28 or abs(by - wh / 2) > wh * 0.38:
             continue
@@ -258,8 +347,25 @@ def sideways_crop(canvas: Image.Image, seat: str, col: int, row: int):
     if not out:
         return None
     _dist, aspect, x0, y0, x1, y1 = min(out)
-    if aspect < 1.15:
+    if aspect < 1.0:
         return None
+    if seat == "top" and aspect >= 1.30:
+        # 可碰时浅绿色发光边会连到竖牌侧面，形成有大片桌布的假横框。
+        bright = np.asarray(wide)[y0:y1, x0:x1, :3].min(axis=2) > 175
+        if np.mean(bright.mean(axis=0) > 0.25) < 0.72:
+            return None
+    # 牌侧的灰色厚边也会被浅色掩码选中。对家的横置五万因此从
+    # 96×62 变成 98×89，侧家的竖牌则会被横向加宽。用亮牌面复核
+    # 接近正方形的连通域，排除文字间的零星亮点和灰边。
+    if aspect < 1.30:
+        face = np.asarray(wide)[y0:y1, x0:x1, :3].min(axis=2) > 190
+        xs = np.flatnonzero(face.mean(axis=0) > 0.12)
+        ys = np.flatnonzero(face.mean(axis=1) > 0.12)
+        if (xs.size < (x1 - x0) * 0.60 or ys.size < (y1 - y0) * 0.50
+                or xs[-1] - xs[0] + 1 < 1.20 * (ys[-1] - ys[0] + 1)):
+            return None
+        x0, x1 = x0 + int(xs[0]), x0 + int(xs[-1]) + 1
+        y0, y1 = y0 + int(ys[0]), y0 + int(ys[-1]) + 1
     pad = 2
     return wide.crop((max(0, x0 - pad), max(0, y0 - pad),
                       min(ww, x1 + pad), min(wh, y1 + pad)))
@@ -271,6 +377,7 @@ def read_river_slots(
     templates: list[tiles.Template] | None = None,
     topk: int = 3,
     classifier=None,
+    previous: list[RiverSlot] | None = None,
 ) -> tuple[Image.Image, list[RiverSlot]]:
     """返回 (拍平画布, 按弃牌顺序排列的 24 个槽位)。
 
@@ -294,15 +401,71 @@ def read_river_slots(
         box = slot_box(seat, col, row)
         crop = canvas.crop(box)
         occ = slot_occupancy(crop)
+        if occ < OCCUPANCY_MIN:
+            restored = _restore_highlight(crop)
+            if restored is not None:
+                crop = restored
+                occ = slot_occupancy(crop)
         upright = crop.rotate(_UPRIGHT_ROTATE[seat], expand=True) \
             if _UPRIGHT_ROTATE[seat] else crop
+        upright_base = upright
         ranked: list[tuple[str, float]] = []
         sideways = False
-        if occ >= OCCUPANCY_MIN:
+        reused = False
+        if occ >= OCCUPANCY_MIN and previous is not None and idx < len(previous):
+            prev = previous[idx]
+            ref_image = prev.upright_image if prev.upright_image is not None else (
+                None if prev.sideways else prev.image)
+            if prev.occupied and ref_image is not None \
+                    and ref_image.size == upright.size:
+                diff = float(np.abs(
+                    np.asarray(upright, dtype=np.int16)
+                    - np.asarray(ref_image, dtype=np.int16)).mean())
+                if diff <= 2.0:
+                    ranked = list(prev.ranked or [])
+                    sideways = bool(prev.sideways)
+                    reused = True
+        if occ >= OCCUPANCY_MIN and not reused:
             ranked = classify_one(upright)
-            if not ranked or ranked[0][1] < SIDEWAYS_CHECK_BELOW:
+            if (seat in ("left", "right") and OCCUPANCY_MIN <= occ < 0.55
+                    and ranked and ranked[0][1] < LOW_CONF and _glowing_tile_edge(upright)):
+                slots.append(RiverSlot(seat, idx, row, col, box, upright, 0.0, []))
+                continue
+            if (ranked and ranked[0][0] in ("2p", "F") and ranked[0][1] < 0.85
+                    and has_four_dots(upright)):
+                ranked = [("4p", float(ranked[0][1]))] + [
+                    item for item in ranked[1:] if item[0] != "4p"]
+            elif (ranked and ranked[0][0] == "2p" and ranked[0][1] < LOW_CONF
+                    and _two_wide_dot_rows(upright)):
+                # 透视使同排两个筒连在一起。提高对比度后二次分类也
+                # 支持四筒时才换牌名，保留这次分类的实际置信度。
+                retry = classify_one(upright.point(lambda v: (v - 125) * 5 + 125))
+                if retry and retry[0][0] == "4p":
+                    ranked = retry
+            elif (ranked and ranked[0][0] in ("1p", "F") and ranked[0][1] < LOW_CONF
+                  and seat in ("left", "right") and _two_wide_dot_rows(upright, 150)):
+                # 发光时黑色筒纹变浅，牌脚和边框又容易被当作字牌笔画。
+                # 去掉边缘后让分类器复核，不能仅凭宽度改牌名。
+                w, h = upright.size
+                inner = (w // 12, h // 10, w - w // 12, h - h // 10)
+                face = Image.new("RGB", upright.size, "white")
+                face.paste(upright.crop(inner).convert("L").point(
+                    lambda v: (v - 150) * 6 + 128), inner)
+                retry = classify_one(face)
+                if retry and retry[0][0] == "4p" and retry[0][1] >= 0.35:
+                    ranked = retry
+            # 四筒旋转后仍是两行两列，按竖牌分类也可能十分确定。
+            four_dots = bool(ranked and ranked[0][0] == "4p")
+            check_rotation = not ranked or ranked[0][1] < SIDEWAYS_CHECK_BELOW
+            if check_rotation or four_dots:
                 side = sideways_crop(canvas, seat, col, row)
-                if side is not None:
+                if (side is not None and four_dots and ranked[0][1] >= LOW_CONF
+                        and side.width >= 1.35 * side.height and has_four_dots(side)):
+                    # 用完整横牌复核四个筒纹，保留原牌名和分数。旋转后的
+                    # 紧裁图有时会把上下相邻的筒纹粘在一起，误认成二筒。
+                    sideways = True
+                    upright = side.rotate(90, expand=True)
+                elif side is not None and check_rotation:
                     best = None
                     for ang in (90, -90):
                         cand = side.rotate(ang, expand=True)
@@ -310,13 +473,17 @@ def read_river_slots(
                         if r and (best is None or r[0][1] > best[0][0][1]):
                             best = (r, cand)
                     if best is not None:
-                        upright_score = ranked[0][1] if ranked else 0.0
-                        if (best[0][0][1] > SIDEWAYS_MIN_SCORE
-                                and best[0][0][1] > upright_score + 0.15):
+                        r = best[0]
+                        top1 = r[0][1] if r else 0.0
+                        margin = top1 - (r[1][1] if len(r) > 1 else 0.0)
+                        # 横牌形状已由 sideways_crop 证实；旋转后的牌名即使
+                        # 绝对置信度不如竖直误读（0.66 对误认 F 的 0.78），
+                        # 只要候选本身明确（与第二名拉开间隔）就应采用。
+                        if top1 >= SIDEWAYS_MIN_SCORE and margin >= 0.12:
                             ranked, upright = best[0], best[1]
                             sideways = True
         slots.append(RiverSlot(seat, idx, row, col, box, upright, occ, ranked,
-                               sideways=sideways))
+                               sideways=sideways, upright_image=upright_base))
     return canvas, slots
 
 
@@ -325,7 +492,33 @@ def read_river_grid(
     templates: list[tiles.Template] | None = None,
     topk: int = 3,
     classifier=None,
+    previous: dict[str, list[RiverSlot]] | None = None,
+    cache: dict | None = None,
 ) -> dict[str, list[RiverSlot]]:
-    """读四家牌河，返回每家按出牌顺序排列的槽位。"""
-    return {seat: read_river_slots(img, seat, templates, topk, classifier)[1]
-            for seat in SEATS}
+    """读四家牌河，返回每家按出牌顺序排列的槽位。
+
+    ``previous`` 是上一帧的结果时，画面没有变化的占用槽位直接复用上次
+    的分类，只为新增/变化的槽位运行 CNN。空槽位恢复正常后第一次仍会
+    重新分类。
+    """
+    prev = previous or {}
+    out: dict[str, list[RiverSlot]] = {}
+    for seat in SEATS:
+        signature = None
+        if cache is not None:
+            signature = _river_signature(img, seat)
+            cached = cache.get(seat)
+            if (previous is not None and prev.get(seat) is not None
+                    and cached is not None
+                    and signature.shape == cached[0].shape
+                    and float(np.abs(signature - cached[0]).mean())
+                    <= _SIG_MAX_MAD):
+                out[seat] = cached[1]
+                continue
+        _canvas, slots = read_river_slots(
+            img, seat, templates, topk, classifier,
+            previous=prev.get(seat))
+        out[seat] = slots
+        if cache is not None and signature is not None:
+            cache[seat] = (signature, slots)
+    return out

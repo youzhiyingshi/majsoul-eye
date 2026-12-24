@@ -2,13 +2,16 @@
 numpy>=2.0
 pillow>=11.0
 
-# ---- M1 后期：牌面识别（装 opencv 再改代码，现在不用） ----
-# opencv-python>=4.10
+# ---- 和牌大字匹配 ----
+opencv-python>=4.10
 
 # ---- M3：AI 推理 ----
 # 牌面 CNN 训练/推理需要；CPU 轮子即可
 torch>=2.5
 # onnxruntime>=1.20        # 已装
+
+# ---- 场况 OCR ----
+rapidocr_onnxruntime>=1.2.3
 
 # ---- M4：悬浮窗 ----
 # PySide6>=6.8

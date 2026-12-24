@@ -406,10 +406,13 @@ def extract_melds(img: Image.Image, seat: str, out: Path | None,
     ordered = _merge_backs(img, ordered, cfg["meld_axis"], back_color)
 
     pieces: list[Piece] = []
-    # 一个副露最少 3 张（吃/碰 3 张、杠 4 张）。
-    # 只有 1~2 张的是别家**盖着的手牌**边缘混进来的（实测上家门清时，
-    # 他手牌的牌背正好落在副露扫描区里，米白+红色都符合判据，但根本不是副露）。
-    if len(ordered) < 3:
+    # 暗杠只翻出中间两张同牌明牌、两端牌背没被补出来时，这里只有 2 块。
+    # 不能像旧版那样把 <3 一律丢掉：那会让实时副露快照永远看不到“只有两张
+    # 明牌的暗杠”，也让 resolve_opponent_ankan_pair 的兜底永远走不到。
+    # 别家手牌的白色棱边会混进来，但那由 hand_boxes（实时链路按手牌稳定
+    # 范围传入）剔除；单独调用本函数时保留 2 块，交给上层用牌名/增量判断。
+    # 只有 1 块肯定不够一组副露。
+    if len(ordered) < 2:
         return []
     for i, box in enumerate(ordered):
         name = f"{i:02d}.png"
@@ -516,6 +519,68 @@ def _merge_backs(img: Image.Image, ordered, axis: str, color):
     return sorted(out, key=(lambda b: b.x0) if horiz else (lambda b: b.y0))
 
 
+def locate_own_hand(img: Image.Image):
+    """定位自家手牌区，不写任何文件。
+
+    返回 ``(big, drawn_idx, meld_boxes)``：
+      · big        手牌区里较大的一堆（含摸牌位）
+      · drawn_idx  big 中哪一张是独立摸牌；没有则为 None
+      · meld_boxes 较小的一堆，已合并暗杠牌背
+
+    实时链路每帧都会调用这里，所以先和磁盘落图拆开。规则沿用原来的
+    高度分区 + 摸牌位间距判据，保证离线切图和在线识别一致。
+    """
+    boxes = _blocks_rect(img, SELF_BOTTOM_ROI, with_backs=False)
+    boxes = sorted(boxes, key=lambda b: b.x0)
+    if not boxes:
+        return [], None, []
+
+    heights = sorted(b.height for b in boxes)
+    big = [b for b in boxes]
+    small: list[detect.Box] = []
+    if heights[0] > 0 and heights[-1] / heights[0] > 1.4:
+        thr = (heights[0] + heights[-1]) / 2
+        big = [b for b in boxes if b.height > thr]
+        small = [b for b in boxes if b.height <= thr]
+
+    # 花色图案（例如一筒中央的大圆、白板内部纹理）可能被切成一个高度较小
+    # 的块，被后续的高度分区误当成副露。副露牌位于手牌之外，不会以中心
+    # 落在某张手牌框内部；先剔除这类“牌内装饰块”。
+    if small and big:
+        small = [
+            s for s in small
+            if not any(
+                b.x0 <= (s.x0 + s.x1) / 2 <= b.x1
+                and b.y0 <= (s.y0 + s.y1) / 2 <= b.y1
+                for b in big)
+        ]
+
+    # 摸到的那张 = 和前面**明显拉开一段距离**的最后一张。
+    # 没拉开就说明现在没摸牌（不是自己的回合，或者刚打完），
+    # 那就全部算手牌 —— 不能默认"最后一张一定是摸的"。
+    #
+    # 阈值实测：正常牌距 92px，摸牌拉开到 122px（1.33 倍）。
+    # 所以倍数取 1.20、再要求绝对多出 12px 以上，两个条件都满足才算摸牌。
+    # （只用 1.35 会漏掉 122/92=1.33 这种，只用倍数又会被 1~2px 的抖动误触发。）
+    drawn_idx = None
+    if len(big) >= 2:
+        pitch = [b.x0 - a.x0 for a, b in zip(big, big[1:])]
+        med_pitch = sorted(pitch)[len(pitch) // 2]
+        if (med_pitch > 0 and pitch[-1] > med_pitch * 1.20
+                and pitch[-1] - med_pitch >= 12):
+            drawn_idx = len(big) - 1
+
+    # 副露那堆在切图前先合并牌背（暗杠两端）。
+    small = _merge_backs(img, small, "x", sample_tileback_color(img))
+    # 默认橙色牌背与宝牌栏采样到的深红色可能不同。仅当两张明牌的
+    # 左右各有一张橙色牌背时，才补成完整的暗杠。
+    if len(small) == 2:
+        full = _merge_backs(img, small, "x", (255, 161, 43))
+        if len(full) == 4 and full[1:3] == small:
+            small = full
+    return big, drawn_idx, small
+
+
 def extract_hand(img: Image.Image, out: Path) -> list[Piece]:
     """自家手牌 —— 分三类存放：
 
@@ -534,36 +599,11 @@ def extract_hand(img: Image.Image, out: Path) -> list[Piece]:
         f.unlink()
     (out / "hand" / "melds").mkdir(parents=True, exist_ok=True)
 
-    boxes = _blocks_rect(img, SELF_BOTTOM_ROI, with_backs=False)
-    boxes = sorted(boxes, key=lambda b: b.x0)
-    if not boxes:
-        # 没找到任何牌 —— 多半不是对局画面（大厅、结算页之类）
+    big, drawn_idx, small = locate_own_hand(img)
+    if not big:
         return [], []
 
-    heights = sorted(b.height for b in boxes)
-    big = [b for b in boxes]
-    small: list[detect.Box] = []
-    if heights[0] > 0 and heights[-1] / heights[0] > 1.4:
-        thr = (heights[0] + heights[-1]) / 2
-        big = [b for b in boxes if b.height > thr]
-        small = [b for b in boxes if b.height <= thr]
-
     pieces: list[Piece] = []
-    # 摸到的那张 = 和前面**明显拉开一段距离**的最后一张。
-    # 没拉开就说明现在没摸牌（不是自己的回合，或者刚打完），
-    # 那就全部算手牌 —— 不能默认"最后一张一定是摸的"。
-    #
-    # 阈值实测：正常牌距 92px，摸牌拉开到 122px（1.33 倍）。
-    # 所以倍数取 1.20、再要求绝对多出 12px 以上，两个条件都满足才算摸牌。
-    # （只用 1.35 会漏掉 122/92=1.33 这种，只用倍数又会被 1~2px 的抖动误触发。）
-    drawn_idx = None
-    if len(big) >= 2:
-        pitch = [b.x0 - a.x0 for a, b in zip(big, big[1:])]
-        med_pitch = sorted(pitch)[len(pitch) // 2]
-        if (med_pitch > 0 and pitch[-1] > med_pitch * 1.20
-                and pitch[-1] - med_pitch >= 12):
-            drawn_idx = len(big) - 1
-
     for i, b in enumerate(big):
         if i == drawn_idx:
             target = out / "hand" / "drawn.png"
@@ -581,8 +621,6 @@ def extract_hand(img: Image.Image, out: Path) -> list[Piece]:
     if drawn_idx is None and stale.exists():
         stale.unlink()
 
-    # 副露那堆单独切
-    small = _merge_backs(img, small, "x", sample_tileback_color(img))
     meld_pieces = extract_self_melds(img, out, small)
     return pieces, meld_pieces
 
@@ -615,13 +653,18 @@ def tiles_occupancy(img: Image.Image) -> float:
     return float(mask.mean()) if mask.size else 0.0
 
 
+def locate_dora(img: Image.Image) -> list[detect.Box]:
+    """只定位（不写图）宝牌区的牌面块，按从左到右排序。"""
+    return sorted(_blocks(img, "DORA_AREA"), key=lambda b: b.x0)
+
+
 def extract_dora(img: Image.Image, out: Path) -> list[Piece]:
     d = out / "dora"
     d.mkdir(parents=True, exist_ok=True)
     for f in d.glob("*.png"):
         f.unlink()
 
-    boxes = sorted(_blocks(img, "DORA_AREA"), key=lambda b: b.x0)
+    boxes = locate_dora(img)
     pieces = []
     for i, box in enumerate(boxes, 1):
         name = f"{i:02d}.png"

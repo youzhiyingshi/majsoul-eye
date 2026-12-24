@@ -1,5 +1,10 @@
 # 别家事件流（opp_events.py）—— 2026-12-15 重写
 
+> 说明：本文是离线 `probe_opp.py` / `opp_events.py` 链路的历史说明。
+> 实时链路使用 `majsoul_eye.state.opponent_stream.OpponentStreamTracker`
+> 与 `FrameRuntime`，已经支持暗杠/加杠/吃碰、副露后基准重建和杠后宝牌；
+> 最新流程和真实录像验证见 [MJAI.md](MJAI.md)。
+
 按用户描述的逻辑重做，入口：
 
 ```powershell
