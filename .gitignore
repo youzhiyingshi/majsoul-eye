@@ -23,11 +23,12 @@ venv/
 .pytest_cache/
 .mypy_cache/
 
-# 模型权重（几百 MB，单独管理）
+# 只发布默认牌面模型，其他训练权重和 Mortal 权重保留在本地
 *.pth
 *.onnx
 *.pt
-models/
+/models/*
+!/models/tile_cls.pt
 
 # 编辑器
 .vscode/

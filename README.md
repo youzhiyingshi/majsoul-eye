@@ -37,15 +37,22 @@ py -3.12 -m venv .venv
 
 项目已固定使用 `rapidocr-onnxruntime==1.2.3`。从旧版升级时，请先关闭程序，在原项目目录重新执行上面的 `pip install -r requirements.txt` 命令。无需删除虚拟环境或重新训练已有的牌面模型。
 
-### 2. 准备牌面模型
+### 2. 使用随附的牌面模型
 
-源码仓库不包含训练好的权重。如果已有可信的配套模型，将它放在 `models/tile_cls.pt` 即可。否则使用仓库内的 37 张牌面素材训练一次。
+**无需自行训练。** 从 GitHub 克隆或下载并解压完整项目后，程序会自动加载 `models/tile_cls.pt`（约 1 MB），用于识别 37 种牌面。确认文件存在后，直接继续第 3 步安装 Mortal。
+
+旧版用户如果曾自行训练同名模型，请先将原文件移到项目外备份，再更新代码，以免 Git 因文件冲突中止更新。缺少随附模型时，请重新下载完整项目。
+
+<details>
+<summary>开发者可选：训练另一份模型</summary>
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\train_tile_cnn.py --samples 250 --epochs 15
+.\.venv\Scripts\python.exe scripts\train_tile_cnn.py --samples 250 --epochs 15 --out models/tile_cls_local.pt
 ```
 
-训练完成后会生成 `models/tile_cls.pt`。缺少权重时程序会退回模板匹配，速度和识别效果可能受到影响。
+该命令将训练结果另存为 `models/tile_cls_local.pt`，保留默认模型。
+
+</details>
 
 ### 3. 安装本地 Mortal 并自检
 
@@ -110,4 +117,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup_mortal.ps1
 - `assets/` 包含牌面素材与和牌提示模板。部分 `tests/` 测试依赖本地录像或已安装的 Mortal。
 - [悬浮窗与运行参数](docs/HUD.md) · [场况识别](docs/FIELD_READER.md) · [牌河识别](docs/RIVER_GRID.md) · [对手动作](docs/OPP_EVENTS.md) · [MJAI 与 Mortal](docs/MJAI.md)
 
-开发时请将个人截图、录像、诊断记录、虚拟环境和模型权重留在本地。第三方工具、模型和游戏素材的使用与分发请遵循各自的授权条件。
+开发时请将个人截图、录像、诊断记录、虚拟环境和额外训练的权重留在本地。第三方工具、模型和游戏素材的使用与分发请遵循各自的授权条件。

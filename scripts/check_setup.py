@@ -66,7 +66,7 @@ def run_checks(*, echo: Callable[[str], None] = print) -> list[tuple[str, str]]:
         if classifier.load_classifier().kind == "cnn":
             item("PASS", "牌面 CNN 模型可加载")
         else:
-            item("WARN", "未找到 models/tile_cls.pt，当前使用模板匹配。建议先运行 scripts/train_tile_cnn.py")
+            item("WARN", "未找到 models/tile_cls.pt，当前使用模板匹配。请从完整项目中恢复随附的牌面模型")
     except Exception as exc:
         item("FAIL", f"牌面模型加载失败：{exc}")
 
