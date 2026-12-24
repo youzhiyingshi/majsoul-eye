@@ -130,25 +130,27 @@ def _signature(crop: Image.Image) -> str:
     return blake2b(crop.tobytes(), digest_size=8).hexdigest()
 
 
-def _observe(img: Image.Image, box, classifier: TileClassifier, *,
-             drawn: bool = False, back: bool = False,
-             cache: dict[str, TileObservation] | None = None) -> TileObservation:
-    crop = img.crop((box.x0, box.y0, box.x1, box.y1))
-    sig = _signature(crop)
-    prev = cache.get(sig) if cache is not None else None
-    if prev is not None and prev.back == back:
-        ranked = list(prev.ranked)
-        label = prev.label
-        score = prev.score
+def _observe_hand(img, boxes, drawn_idx, classifier, cache):
+    # 先筛掉已缓存的牌。摸牌时通常只需要识别一张，理牌时才有多张。
+    prepared, missing = [], []
+    for box in boxes:
+        coords = (int(box.x0), int(box.y0), int(box.x1), int(box.y1))
+        crop = img.crop(coords)
+        sig = _signature(crop)
+        prev = cache.get(sig)
+        if prev is None or prev.back:
+            missing.append(crop)
+            prev = None
+        prepared.append((coords, sig, prev))
+    if isinstance(classifier, TileClassifier):
+        results = iter(classifier.classify_many(missing, topk=3))
     else:
-        ranked = [] if back else list(classifier(crop, topk=3))
-        label = ranked[0][0] if ranked else "?"
-        score = float(ranked[0][1]) if ranked else 0.0
-    return TileObservation(
-        label=label, score=score, ranked=ranked,
-        box=(int(box.x0), int(box.y0), int(box.x1), int(box.y1)),
-        drawn=drawn, back=back, signature=sig,
-    )
+        results = (classifier(crop, topk=3) for crop in missing)
+    for i, (coords, sig, prev) in enumerate(prepared):
+        ranked = list(prev.ranked if prev is not None else next(results))
+        label, score = ranked[0] if ranked else ("?", 0.0)
+        yield TileObservation(label=label, score=float(score), ranked=ranked,
+                              box=coords, drawn=i == drawn_idx, back=False, signature=sig)
 
 
 def _observe_meld(img: Image.Image, box, classifier: TileClassifier, *,
@@ -248,11 +250,11 @@ def read_own_hand(img: Image.Image, *,
 
     concealed: list[TileObservation] = []
     drawn: TileObservation | None = None
-    for i, box in enumerate(big):
-        if i == drawn_idx:
-            drawn = _observe(img, box, clf, drawn=True, cache=cache)
+    for tile in _observe_hand(img, big, drawn_idx, clf, cache):
+        if tile.drawn:
+            drawn = tile
         else:
-            concealed.append(_observe(img, box, clf, cache=cache))
+            concealed.append(tile)
 
     if drawn is None:
         disabled = _disabled_tile(img, big, meld_boxes, clf)

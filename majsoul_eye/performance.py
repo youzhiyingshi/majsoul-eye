@@ -115,7 +115,7 @@ class PerformanceMonitor:
                             window_ms=_ms(grab-tick), capture_ms=_ms(now-grab),
                             interval_ms=_ms(now-self.captures[-1]) if self.captures else None,
                             capture_fps=self._fps(self.captures, now),
-                            hand_ms=0, river_ms=0, opponent_ms=0, field_ms=0,
+                            hand_ms=0, river_ms=0, opponent_ms=0, field_ms=0, meld_ms=0,
                             fusion_ms=0, mortal_ms=0, host_wait_ms=0, diag_ms=0, exchanges=[])
         if self.sample is None or now - self.sample[0] >= 1:
             cpu = time.process_time()

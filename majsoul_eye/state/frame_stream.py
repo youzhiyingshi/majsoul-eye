@@ -57,6 +57,7 @@ class FrameSignals:
     frame: int = -1
     gap_discard: Event | None = None
     multiple_river_jumps: bool = False
+    draw_pending: bool = False
 
 
 class FrameStream:
@@ -66,10 +67,11 @@ class FrameStream:
                  river_min_stable_frames: int = 2,
                  river_min_stable_sec: float = 0.15,
                  field_reader=None,
-                 read_field: bool = False):
+                 read_field: bool = False, fast_draw: bool = False):
         self.clf = classifier or load_classifier()
         self.own_tracker = OwnHandTracker(min_stable_frames=own_min_stable_frames,
-                                          min_stable_sec=own_min_stable_sec)
+                                          min_stable_sec=own_min_stable_sec,
+                                          fast_draw=fast_draw)
         self.river_tracker = RiverTracker(min_stable_frames=river_min_stable_frames,
                                           min_stable_sec=river_min_stable_sec)
         self._field_reader = field_reader
@@ -156,4 +158,5 @@ class FrameStream:
         return FrameSignals(own=own_obs, grids=grids,
                             own_events=own_events, river_events=river_events,
                             field=field_obs, t=float(t), frame=int(frame),
-                            gap_discard=gap_discard, multiple_river_jumps=len(jumped) >= 2)
+                            gap_discard=gap_discard, multiple_river_jumps=len(jumped) >= 2,
+                            draw_pending=self.own_tracker.draw_pending)

@@ -72,7 +72,7 @@ class OwnHandTracker:
 
     def __init__(self, min_stable_frames: int = 2,
                  min_stable_sec: float = 0.25,
-                 meld_confirm_sec: float = 0.75):
+                 meld_confirm_sec: float = 0.75, *, fast_draw: bool = False):
         if min_stable_frames < 1:
             raise ValueError("min_stable_frames 必须 >= 1")
         if min_stable_sec < 0:
@@ -80,6 +80,7 @@ class OwnHandTracker:
         self.min_stable_frames = int(min_stable_frames)
         self.min_stable_sec = float(min_stable_sec)
         self.meld_confirm_sec = float(meld_confirm_sec)
+        self.fast_draw = fast_draw
         self._committed: _Snapshot | None = None
         self._pending: _Snapshot | None = None
         self._pending_count = 0
@@ -305,12 +306,26 @@ class OwnHandTracker:
         )
         return [tsumo, dahai]
 
+    @property
+    def draw_pending(self) -> bool:
+        before, pending = self._committed, self._pending
+        return bool(self.fast_draw and before and pending
+                    and not self._post_call_pending and self._inferred_draw is None
+                    and before.obs.drawn is None and pending.obs.drawn is not None
+                    and pending.obs.drawn.score >= 0.90
+                    and before.key[0] == pending.key[0]
+                    and before.key[2] == pending.key[2])
+
     def _required_stable_sec(self, committed: _Snapshot | None,
                              snap: _Snapshot) -> float:
         """普通状态按 min_stable_sec；疑似出牌动画的大额掉牌多等一会。"""
         if committed is None:
             return self.min_stable_sec
         prev, cur = committed.obs, snap.obs
+        # 仅实时链路中两帧相同的独立摸牌可提前确认；打牌、副露仍按原时限。
+        if (self.draw_pending and cur.drawn is not None and cur.drawn.score >= 0.90
+                and self._pending_count >= 2 and self._pending.frame + 1 == snap.frame):
+            return min(0.15, self.min_stable_sec)
         if prev.drawn is None or cur.drawn is not None:
             if (prev.drawn is not None and cur.drawn is not None
                     and prev.drawn.label == cur.drawn.label

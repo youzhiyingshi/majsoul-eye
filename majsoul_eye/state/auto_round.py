@@ -429,7 +429,7 @@ class AutoRoundRuntime:
             return FrameRuntime(session, tolerance=tolerance,
                                 owns_session=True,
                                 gap_reset_sec=gap_reset_sec,
-                                frame_stream=FrameStream(classifier=clf))
+                                frame_stream=FrameStream(classifier=clf, fast_draw=True))
 
         if "watch_stream_factory" not in kwargs:
             kwargs["watch_stream_factory"] = lambda: FrameStream(classifier=clf)

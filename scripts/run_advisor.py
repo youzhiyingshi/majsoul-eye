@@ -164,13 +164,15 @@ class FramePacer:
         self.fixed = None if fps is None else 1.0 / max(0.5, float(fps))
         self.recent = deque(maxlen=4)
 
-    def period(self, spent: float, active: bool) -> float:
+    def period(self, spent: float, active: bool, draw_pending: bool = False) -> float:
         if self.fixed is not None:
             return self.fixed
         if not active or spent >= 0.180:
             self.recent.clear()
             return 0.25
         self.recent.append(spent)
+        if draw_pending:
+            return 0.18
         if len(self.recent) == 4 and sum(self.recent) <= 0.400:
             return 0.20
         return 0.25
@@ -343,7 +345,9 @@ class AdvisorWorker(threading.Thread):
                         self._emit(state, now)
                 idx += 1
                 spent = time.perf_counter() - tick
-                period = self.pacer.period(spent, upd.active and not upd.started)
+                signals = getattr(upd.runtime_update, "signals", None)
+                period = self.pacer.period(spent, upd.active and not upd.started,
+                                           getattr(signals, "draw_pending", False))
                 if spent < period:
                     self.stop_event.wait(period - spent)
         finally:

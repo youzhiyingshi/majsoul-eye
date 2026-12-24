@@ -19,8 +19,7 @@
 
 性能
 ----
-连通域标记用"行游程 + 并查集"，复杂度是 O(游程数) 而不是 O(像素数)，
-一个牌河区域大约 5~15 ms。
+采用 OpenCV 四邻接连通域标记，保持从上到下、从左到右的扫描顺序。
 """
 
 from __future__ import annotations
@@ -32,6 +31,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+import cv2
 import numpy as np
 from PIL import Image
 
@@ -93,14 +93,18 @@ def tile_mask(img: Image.Image) -> np.ndarray:
     判据是"牌长什么样"，不是"桌布是什么颜色" ——
     这样换桌布不用改代码。
     """
-    a = np.asarray(img.convert("RGB"), dtype=np.int16)
-    lum = a.mean(axis=2)
-    chroma = a.max(axis=2) - a.min(axis=2)
-    return (lum > LUM_MIN) & (chroma < CHROMA_MAX)
+    rgb = img if img.mode == "RGB" else img.convert("RGB")
+    if not rgb.width or not rgb.height:
+        return np.zeros((rgb.height, rgb.width), dtype=bool)
+    r, g, b = cv2.split(np.asarray(rgb))
+    # RGB 求和须提升到 16 位，避免白色牌面溢出。
+    total = np.add(r, g, dtype=np.uint16) + b
+    chroma = np.maximum(np.maximum(r, g), b) - np.minimum(np.minimum(r, g), b)
+    return (total > 3 * LUM_MIN) & (chroma < CHROMA_MAX)
 
 
 # --------------------------------------------------------------------------- #
-# 连通域（行游程 + 并查集）
+# 牌背与区域掩码
 # --------------------------------------------------------------------------- #
 def tileback_mask(img: Image.Image) -> np.ndarray:
     """牌背（暗杠两端那种盖着的牌）的掩码。
@@ -138,20 +142,6 @@ def quad_mask(quad_px, width: int, height: int):
         if len(xs) >= 2:
             mask[y, max(0, int(min(xs))):min(width, int(max(xs)) + 1)] = True
     return mask
-
-
-def _runs_of_row(row: np.ndarray) -> list[tuple[int, int]]:
-    """一行里所有连续 True 的 (起点, 终点) 闭区间。"""
-    if not row.any():
-        return []
-    d = np.diff(row.astype(np.int8))
-    starts = list(np.flatnonzero(d == 1) + 1)
-    ends = list(np.flatnonzero(d == -1))
-    if row[0]:
-        starts.insert(0, 0)
-    if row[-1]:
-        ends.append(len(row) - 1)
-    return list(zip(starts, ends))
 
 
 # --------------------------------------------------------------------------- #
@@ -193,53 +183,12 @@ def label_components(mask: np.ndarray) -> list[tuple[int, int, int, int, int]]:
     用 4 邻接而不是 8 邻接：8 邻接会把"只在角上碰到"的两块也算连通，
     在牌这种密集网格里会造成大量误合并。
     """
-    h, _w = mask.shape
-    parent: list[int] = []
-    runs: list[tuple[int, int, int]] = []       # (y, c0, c1)
-
-    def find(a: int) -> int:
-        while parent[a] != a:
-            parent[a] = parent[parent[a]]
-            a = parent[a]
-        return a
-
-    def union(a: int, b: int) -> None:
-        ra, rb = find(a), find(b)
-        if ra != rb:
-            parent[max(ra, rb)] = min(ra, rb)
-
-    prev: list[tuple[int, int, int]] = []       # (c0, c1, run_id)
-    for y in range(h):
-        cur: list[tuple[int, int, int]] = []
-        for c0, c1 in _runs_of_row(mask[y]):
-            rid = len(runs)
-            runs.append((y, c0, c1))
-            parent.append(rid)
-            for p0, p1, pid in prev:
-                if p1 >= c0 and p0 <= c1:      # 4 邻接：要求真正的列重叠
-                    union(rid, pid)
-            cur.append((c0, c1, rid))
-        prev = cur
-
-    # 按根归并，直接从游程算 bbox 和面积，不做像素级操作
-    groups: dict[int, list[int]] = {}
-    for rid in range(len(runs)):
-        groups.setdefault(find(rid), []).append(rid)
-
-    out: list[tuple[int, int, int, int, int]] = []
-    for members in groups.values():
-        x0 = y0 = 1 << 30
-        x1 = y1 = -1
-        area = 0
-        for rid in members:
-            y, c0, c1 = runs[rid]
-            area += c1 - c0 + 1
-            x0 = min(x0, c0)
-            x1 = max(x1, c1)
-            y0 = min(y0, y)
-            y1 = max(y1, y)
-        out.append((x0, y0, x1, y1, area))
-    return out
+    if not mask.size:
+        return []
+    _, _, stats, _ = cv2.connectedComponentsWithStatsWithAlgorithm(
+        np.ascontiguousarray(mask, dtype=np.uint8), 4, cv2.CV_32S, cv2.CCL_SAUF)
+    return [(x, y, x + w - 1, y + h - 1, area)
+            for x, y, w, h, area in stats[1:].tolist()]
 
 
 # --------------------------------------------------------------------------- #

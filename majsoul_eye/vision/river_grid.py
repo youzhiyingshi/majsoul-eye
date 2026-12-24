@@ -24,6 +24,7 @@ from PIL import Image
 
 from ..paths import ASSETS_TILES
 from . import layout, tiles
+from .classifier import TileClassifier
 
 SEATS = ("self", "top", "left", "right")
 COLS = 6
@@ -200,12 +201,14 @@ def discard_order(seat: str) -> list[tuple[int, int]]:
 
 def tile_face_mask(crop: Image.Image) -> np.ndarray:
     """浅色牌面区域的像素掩码。蓝背景、红牌脚、阴影不计入。"""
-    a = np.asarray(crop.convert("RGB"), dtype=np.int16)
-    r, g, b = a[..., 0], a[..., 1], a[..., 2]
-    mx = a.max(axis=2)
-    mn = a.min(axis=2)
+    rgb = crop if crop.mode == "RGB" else crop.convert("RGB")
+    if not rgb.width or not rgb.height:
+        return np.zeros((rgb.height, rgb.width), dtype=bool)
+    r, g, b = cv2.split(np.asarray(rgb))
+    mx = np.maximum(np.maximum(r, g), b)
+    mn = np.minimum(np.minimum(r, g), b)
     return ((r > 135) & (g > 130) & (b > 120)
-            & ((mx - mn) < 70) & (np.abs(r - b) < 55))
+            & ((mx - mn) < 70) & (cv2.absdiff(r, b) < 55))
 
 
 def slot_occupancy(crop: Image.Image) -> float:
@@ -375,6 +378,7 @@ def read_river_slots(
             return list(tiles.classify(im, templates, topk=topk))
         return []
 
+    prepared, missing = [], []
     for idx, (col, row) in enumerate(order):
         box = slot_box(seat, col, row)
         crop = canvas.crop(box)
@@ -404,7 +408,19 @@ def read_river_slots(
                     sideways = bool(prev.sideways)
                     reused = True
         if occ >= OCCUPANCY_MIN and not reused:
-            ranked = classify_one(upright)
+            missing.append(upright)
+        prepared.append((box, upright_base, occ, ranked, sideways, reused))
+
+    # 只批量识别首次竖放候选。横牌、发光和低置信度复核仍按原规则进行。
+    if isinstance(classifier, TileClassifier):
+        results = iter(classifier.classify_many(missing))
+    else:
+        results = map(classify_one, missing)
+    for idx, (col, row) in enumerate(order):
+        box, upright_base, occ, ranked, sideways, reused = prepared[idx]
+        upright = upright_base
+        if occ >= OCCUPANCY_MIN and not reused:
+            ranked = next(results)
             if (seat == "self" and col == 5 and row >= 2 and ranked
                     and ranked[0][1] < LOW_CONF and occ < 0.60):
                 # 第三排右端受透视影响，固定网格可能只裁到左半张牌。

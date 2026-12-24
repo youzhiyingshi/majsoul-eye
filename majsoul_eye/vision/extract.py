@@ -80,13 +80,17 @@ def sample_tileback_color(img: Image.Image):
 
 def tileback_mask_color(img: Image.Image, color, tol: int = 48):
     """按采样到的牌背主色生成掩码。"""
+    import cv2
     import numpy as np
 
     if color is None:
         return None
-    a = np.asarray(img.convert("RGB"), dtype=np.int16)
-    d = np.abs(a - np.array(color, dtype=np.int16)).max(axis=2)
-    return d <= tol
+    if not img.width or not img.height:
+        return np.zeros((img.height, img.width), dtype=bool)
+    rgb = img if img.mode == "RGB" else img.convert("RGB")
+    lo = tuple(int(c) - tol for c in color)
+    hi = tuple(int(c) + tol for c in color)
+    return cv2.inRange(np.asarray(rgb), lo, hi) != 0
 
 
 @dataclass
@@ -171,7 +175,6 @@ def _find_in(img: Image.Image, area):
 
 def _blocks_rect(img: Image.Image, area, cream_min: float = 0.45,
                  ink_min: float = 0.0, with_backs: bool = False) -> list[detect.Box]:
-    bbox, quad = _area_box(img, area)
     boxes = _find_in(img, area)
     if len(boxes) >= 3:
         areas = sorted(b.width * b.height for b in boxes)
@@ -187,6 +190,7 @@ def _blocks_rect(img: Image.Image, area, cream_min: float = 0.45,
     # 暗杠两端是**盖着的牌**（红底金纹），米白判据一定扫不到。
     # 单独用牌背颜色再找一遍补上，否则一组杠只切到中间亮的两张。
     if with_backs:
+        bbox, quad = _area_box(img, area)
         back_full = detect.tileback_mask(img)
         if quad is not None:
             back_full = back_full & quad
@@ -392,7 +396,8 @@ def extract_melds(img: Image.Image, seat: str, out: Path | None,
     #   暗杠          → 2 张亮 + 2 张背
     # 亮牌不足 2 张说明这块根本不是副露，而是别家**盖着的手牌**
     # （门清时整排都是红牌背，颜色和暗杠的牌背一样，光看颜色分不出来）。
-    if len([b for b in boxes if _cream_ratio(img, b) >= 0.45]) < 2:
+    # _blocks 已按 0.45 的牌面占比过滤过。
+    if len(boxes) < 2:
         return []
 
     axis = cfg["meld_axis"]

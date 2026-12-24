@@ -468,6 +468,7 @@ atexit.register(_close_log)
 
 
 def _instrument(monitor):
+    from majsoul_eye.state.frame_runtime import FrameRuntime
     from majsoul_eye.mortal.client import MortalHost
     from majsoul_eye.state import frame_stream as fs
     from majsoul_eye.state.live_session import LiveSession
@@ -482,6 +483,7 @@ def _instrument(monitor):
         (fs.RiverTracker, "update", "river_ms"),
         (OpponentCurveReader, "read", "opponent_ms"),
         (OpponentStreamTracker, "update", "opponent_ms"),
+        (FrameRuntime, "_read_meld_snapshot", "meld_ms"),
         (FieldReader, "read", "field_ms"),
         (StreamingFuser, "advance", "fusion_ms"),
         (LiveSession, "add_own", "submit_ms"),

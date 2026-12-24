@@ -20,6 +20,20 @@ class TileClassifier:
     kind: str = "templates"
     model_path: Path | None = None
 
+    def classify_many(self, crops, topk: int | None = None):
+        """同一画面中需要重读的牌一起推理，保留原顺序和分数。"""
+        if self.model is None or len(crops) < 2:
+            return [self(im, topk) for im in crops]
+        import torch
+        import numpy as np
+
+        k = int(topk or self.topk)
+        with torch.inference_mode():
+            batch = torch.cat([tile_cls.to_tensor(im) for im in crops])
+            probs = self.model(batch).softmax(dim=1).numpy()
+        return [[(self.labels[int(i)], float(row[i])) for i in np.argsort(-row)[:k]]
+                for row in probs]
+
     def __call__(self, img: Image.Image, topk: int | None = None) -> list[tuple[str, float]]:
         k = int(topk or self.topk)
         if self.model is not None:

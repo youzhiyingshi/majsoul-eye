@@ -163,7 +163,7 @@ def read_meld_snapshot(img: Image.Image, seat: str, *,
             median_ratio > 0
             and (ratio > median_ratio * _CALLED_RATIO_DEVIATION
                  or ratio < median_ratio / _CALLED_RATIO_DEVIATION))
-        ranked_base = _rank(base_angle)
+        ranked_base = [] if called_rotated else _rank(base_angle)
         best_label, best_score = "?", 0.0
         if called_rotated:
             # 被叫来的那张牌相对本座基准多转 90°；基准角度读出的高置信度

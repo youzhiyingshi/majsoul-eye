@@ -58,7 +58,8 @@ def build_model():
 
 def to_tensor(img: Image.Image):
     torch = _torch()
-    a = np.asarray(img.convert("RGB").resize(INPUT_SIZE, Image.LANCZOS),
+    rgb = img if img.mode == "RGB" else img.convert("RGB")
+    a = np.asarray(rgb.resize(INPUT_SIZE, Image.LANCZOS),
                    dtype=np.float32) / 255.0
     a = (a - 0.5) / 0.25
     return torch.from_numpy(a).permute(2, 0, 1).unsqueeze(0)
@@ -69,8 +70,11 @@ def predict(img: Image.Image, model, labels=None, topk: int = 3,
     torch = _torch()
     labels = list(labels or LABELS)
     x = to_tensor(img).to(device)
-    model.eval().to(device)
-    with torch.no_grad():
+    if model.training:
+        model.eval()
+    if next(model.parameters()).device != torch.device(device):
+        model.to(device)
+    with torch.inference_mode():
         probs = torch.softmax(model(x), dim=1)[0].cpu().numpy()
     idx = np.argsort(-probs)[:topk]
     return [(labels[int(i)], float(probs[int(i)])) for i in idx]
@@ -81,5 +85,6 @@ def load_model(path: str | Path):
     ckpt = torch.load(Path(path), map_location="cpu", weights_only=False)
     model = build_model()
     model.load_state_dict(ckpt["state_dict"])
-    model.eval()
+    # 输入是 HWC 转来的视图；让 CPU 卷积和池化沿用相同内存布局。
+    model.eval().to(memory_format=torch.channels_last)
     return model, ckpt.get("labels", LABELS), ckpt.get("input_size", INPUT_SIZE)
