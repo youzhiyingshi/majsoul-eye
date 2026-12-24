@@ -42,6 +42,117 @@ def curve(*runs):
 
 
 class DiagRegressionTests(unittest.TestCase):
+    def test_discard_missed_between_frames_requires_exact_meld(self):
+        for seat, labels, expected in [
+            ("right", ["3p", "2p", "1p"], True),
+            ("right", ["3p", "2p", "?"], False),
+            ("right", ["4p", "3p", "2p"], False),
+            ("left", ["3p", "2p", "1p"], False),
+        ]:
+            rt = FrameRuntime(Mock(), frame_stream=Mock())
+            rt._unseen_own_discard = Event("dahai", actor=0, t=495.792,
+                                           pai="1p", conf=.94, source="own_hand")
+            discard = Event("dahai", actor=1 if seat == "right" else 3, t=497.856,
+                            pai="9s", conf=.95)
+            with patch.object(rt, "_read_meld_snapshot",
+                              return_value=MeldSnapshot.from_labels(seat, labels)):
+                result = rt._call_before_discard(None, seat, discard, {}, [])
+            self.assertEqual(result is not None, expected)
+            if expected:
+                self.assertEqual((result.kind, result.pai, result.target), ("chi", "1p", 0))
+                self.assertTrue(rt.opp_tracker.state[seat].awaiting_post_call)
+                self.assertFalse(rt._used_removal_idx)
+
+    def test_old_tile_glitch_does_not_delay_upstream_discard(self):
+        tr = RiverTracker()
+        old = [slot(0, "7m", 0.48), slot(1, "8p")]
+        tr.prime({"left": old}, t=0)
+        new = slot(2, "7p")
+        tr.update({"left": [slot(0, "9m", 0.2), old[1], new]}, t=1)
+        out = tr.update({"left": [slot(0, "7m"), old[1], new]}, t=1.3)
+        self.assertEqual([(e.pai, e.t) for e in out], [("7p", 1)])
+
+    def test_replay_multi_turn_jump_ends_only_replay(self):
+        for replay in [False, True]:
+            runtime = Mock()
+            sig = FrameSignals(make_observation(["1m"] * 3), {}, [], [],
+                               multiple_river_jumps=True)
+            runtime.process.return_value = SimpleNamespace(
+                signals=sig, session=SimpleNamespace(blocked=False))
+            auto = AutoRoundRuntime(runtime_factory=Mock(), watch_stream_factory=Mock)
+            auto._runtime = runtime
+            auto._in_replay = replay
+            result = auto.process(Image.new("RGB", (64, 64)), t=10)
+            self.assertEqual(result.active, not replay)
+            self.assertFalse(result.blocked)
+            self.assertEqual("跳巡" in result.note, replay)
+
+    def test_high_confidence_white_dragon_still_checks_orientation(self):
+        for sideways in (True, False):
+            canvas = Image.new("RGB", (576, 384), (50, 81, 132))
+            cx, cy = map(round, river_grid.slot_center("top", 3, 2))
+            w, h = (96, 60) if sideways else (64, 82)
+            canvas.paste("white", (cx-w//2, cy-h//2, cx+w//2, cy+h//2))
+            with patch.object(river_grid, "rectify_river", return_value=canvas):
+                _, slots = river_grid.read_river_slots(
+                    canvas, "top", classifier=lambda _: [("P", 0.98)])
+            self.assertEqual(slots[8].sideways, sideways)
+
+    def test_cut_in_cannot_replace_baseline_with_isolated_cells(self):
+        tr = RiverTracker()
+        old = [slot(i, label) for i, label in enumerate("P W 9s 9s P 6p 4p 6s".split())]
+        tr.prime({"top": old}, t=0)
+        for t in (0.3, 0.6):
+            tr.update({"top": [old[0], slot(3, "P"), slot(15, "S")]}, t=t)
+        new = slot(8, "6s")
+        new.sideways = True
+        tr.update({"top": old+[new]}, t=1)
+        events = tr.update({"top": old+[new]}, t=1.3)
+        self.assertEqual([(e.pai, e.sideways) for e in events], [("6s", True)])
+        self.assertFalse(tr.removals or tr.resyncs)
+
+    def test_riichi_choice_popup_leaves_real_slot_empty(self):
+        tr = RiverTracker()
+        old = [slot(0, "8p"), slot(1, "4s")]
+        tr.prime({"self": old}, t=0)
+        for t in (0.4, 0.8, 1.6, 2.0):
+            tr.update({"self": old+[slot(14, "2p"), slot(20, "C")]}, t=t)
+        new = slot(2, "8s")
+        new.sideways = True
+        tr.update({"self": old+[new]}, t=3)
+        events = tr.update({"self": old+[new]}, t=3.3)
+        self.assertEqual([(e.pai, e.sideways) for e in events], [("8s", True)])
+        self.assertFalse(tr.removals or tr.resyncs)
+
+    def test_sparse_first_turn_uses_three_consistent_frames(self):
+        tracker = OpponentStreamTracker()
+        tracker.schedule_discard("right", 0)
+        for t in (0, 0.4, 0.8):
+            tracker.update(curve((88, 674)) if t != 0.8 else curve(), t=t)
+        self.assertIn(("right", 0), tracker.pending_discards())
+        out = tracker.update(curve((88, 674)), t=1.1)
+        self.assertEqual([e.kind for e in out], ["draw", "discard"])
+        self.assertFalse(tracker.pending_discards())
+
+    def test_pending_discard_can_catch_up_but_not_bypass_failure(self):
+        from majsoul_eye.state.streaming_fusion import StreamingFuser
+        from majsoul_eye.state.opponent_stream import OpponentHint
+        for late in (False, True):
+            fuser = StreamingFuser(eager=True)
+            fuser.add_river([Event("dahai", actor=1, pai="9s", t=1)])
+            fuser.add_own([Event("tsumo", actor=0, pai="1p", t=1.5)])
+            waiting = {(1, 1.): "等待恢复"}
+            held = fuser.advance(3.1, pending_discards=waiting)
+            self.assertFalse(held.events or held.blocking_issues)
+            if late:
+                self.assertTrue(fuser.advance(3.9, pending_discards=waiting).blocking_issues)
+            else:
+                fuser.add_opp([OpponentHint("draw", "right", 0.99),
+                               OpponentHint("discard", "right", 1, tsumogiri=True)])
+                result = fuser.advance(3.3)
+                self.assertFalse(result.blocking_issues)
+                self.assertEqual([e.kind for e in result.events], ["tsumo", "dahai", "tsumo"])
+
     def test_top_sideways_four_dots_with_weak_rotated_classifier(self):
         for horizontal in (True, False):
             canvas = Image.new("RGB", (576, 384), (50, 81, 132))

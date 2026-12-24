@@ -56,6 +56,7 @@ class FrameSignals:
     t: float = 0.0
     frame: int = -1
     gap_discard: Event | None = None
+    multiple_river_jumps: bool = False
 
 
 class FrameStream:
@@ -99,7 +100,7 @@ class FrameStream:
 
     def process(self, img: Image.Image, *, t: float, frame: int = -1,
                 read_field: bool | None = None) -> FrameSignals:
-        im = img.convert("RGB")
+        im = img if img.mode == "RGB" else img.convert("RGB")
         own_obs = None
         own_sig = _own_signature(im)
         if self._own_cache is not None:
@@ -119,7 +120,13 @@ class FrameStream:
                                            previous=self._prev_grids,
                                            cache=self._river_cache)
         self._prev_grids = grids
+        resyncs = getattr(self.river_tracker, "resyncs", [])
+        before = len(resyncs)
         river_events = self.river_tracker.update(grids, t=t, frame=frame)
+        # 多家同时各新增至少两张连续弃牌，说明一次跨过了完整巡目。
+        jumped = {r.seat for r in resyncs[before:]
+                  if not r.removed and len(r.added) >= 2
+                  and r.added[-1] - r.added[0] == len(r.added) - 1}
         # 开局读场况可能跨过整次摸打。只把间隔后首帧出现、随后稳定的
         # 自家第一打作为证据，手牌还要独立验证一次精确的换牌。
         if self._last_t is not None and t - self._last_t >= 1.5:
@@ -149,4 +156,4 @@ class FrameStream:
         return FrameSignals(own=own_obs, grids=grids,
                             own_events=own_events, river_events=river_events,
                             field=field_obs, t=float(t), frame=int(frame),
-                            gap_discard=gap_discard)
+                            gap_discard=gap_discard, multiple_river_jumps=len(jumped) >= 2)

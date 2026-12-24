@@ -255,6 +255,11 @@ class FieldReader:
     def _center_items_fast(self, im: Image.Image, raw_texts, items) -> None:
         for name, (box, rotation, center) in _CENTER_FAST_CROPS.items():
             text, score = self._rec_crop(im, box, rotation)
+            if name == "round" and not _ROUND_RE.search(text):
+                # 场风旁的 2 有时被读作“之”，用更紧的局名区域独立复核。
+                alternate, confidence = self._rec_crop(im, (923, 392, 1000, 425))
+                if _ROUND_RE.fullmatch(alternate) and confidence >= 0.5:
+                    text, score = alternate, confidence
             if not text:
                 continue
             items.append({"text": text, "score": score,
@@ -375,10 +380,15 @@ class FieldReader:
             and sum(center.scores) + 1000 * int(out.kyotaku) == 100000)
         if (center.bakaze is None or center.kyoku is None
                 or center.scores is None or not balanced):
+            fast = center
             center = FieldObservation()
             items = []
             self._center_items_ocr(im, center.raw_texts, items)
             self._parse_center(center, items)
+            if balanced and center.scores is None:
+                center.scores = fast.scores
+                center.conf["scores"] = fast.conf["scores"]
+                center.issues = [s for s in center.issues if not s.startswith("四家分数")]
         out.bakaze = center.bakaze
         out.kyoku = center.kyoku
         out.scores = center.scores

@@ -120,7 +120,8 @@ def rectify(img: Image.Image, quad: Quad, size: tuple[int, int]) -> Image.Image:
     PIL 的 QUAD 变换语义是"把源四边形拉伸铺满输出"，所以拍平后
     原本的梯形网格会变成真正的等分矩形网格 —— 这正是我们要的。
     """
-    return img.convert("RGB").transform(
+    rgb = img if img.mode == "RGB" else img.convert("RGB")
+    return rgb.transform(
         size,
         Image.QUAD,
         data=quad.to_pixels(*img.size),

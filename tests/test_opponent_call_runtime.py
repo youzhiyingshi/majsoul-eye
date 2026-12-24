@@ -177,6 +177,15 @@ def main() -> int:
                   not expected or (delayed_sess.direct[0].kind == "chi"
                                    and delayed_sess.direct[0].pai == "7p")))
 
+    # 第一帧可读的副露快照已经越过 1.85 秒期限，仍有完整的顺子证据。
+    final, f_session, _, f_img = make_runtime(
+        lambda im, seat, hand_boxes=None: MeldSnapshot.from_labels("top", ["8s", "7s", "6s"]),
+        [RiverRemoval("right", 9, "6s", 5.554)])
+    final.process(f_img, t=5)
+    final.process(f_img, t=6.931)
+    check("稀疏采样超时前最后核对完整副露",
+          lambda: [e.kind for e in f_session.direct] == ["chi"])
+
     # 超时：一直看不到副露牌时，回退为 meld 阻塞提示。
     removals2 = [RiverRemoval("right", 2, "E", 5.0)]
     rt2, sess2, tracker2, img2 = make_runtime(

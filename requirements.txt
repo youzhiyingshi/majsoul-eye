@@ -1,20 +1,9 @@
-# ---- M0/M1：采集与调试（现在就要） ----
+# 屏幕识别与录像读取
 numpy>=2.0
 pillow>=11.0
-
-# ---- 和牌大字匹配 ----
 opencv-python>=4.10
+imageio-ffmpeg>=0.5
 
-# ---- M3：AI 推理 ----
-# 牌面 CNN 训练/推理需要；CPU 轮子即可
+# 牌面识别与场况 OCR
 torch>=2.5
-# onnxruntime>=1.20        # 已装
-
-# ---- 场况 OCR ----
 rapidocr_onnxruntime>=1.2.3
-
-# ---- M4：悬浮窗 ----
-# PySide6>=6.8
-
-# 说明：全部用 `pip install -r requirements.txt` 装。
-# 国内网络慢就先开代理，或加 `-i https://pypi.tuna.tsinghua.edu.cn/simple`。

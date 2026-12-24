@@ -16,18 +16,17 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from PIL import Image
 
-from ..protocol import RoundHeader
-from ..protocol import Event
+from ..protocol import Event, RoundHeader, SEAT_TO_ACTOR
 from ..vision.dora_reader import read_dora_observation
 from . import opp_motion as OM
 from .event_fusion import FusionIssue
 from .frame_stream import FrameSignals, FrameStream
-from .river_tracker import RiverTracker
+from .river_tracker import RiverRemoval, RiverTracker
 from .live_session import LiveSession, SessionUpdate
 from .dora_tracker import DoraTracker
 from .opponent_stream import (
@@ -109,12 +108,14 @@ class FrameRuntime:
         # > 0 时，两帧间隔超过该值说明采集线程被卡住/漏帧，事件流可能已经
         # 缺了一段；直接暂停本局，等下一局干净发牌，绝不带着缺口继续推。
         self._gap_reset_sec = max(0.0, float(gap_reset_sec))
+        self.in_replay = False
         self._last_wall_end: float | None = None
         self._seen_own_desyncs = 0
         # 牌河已经看到自家新弃牌、但手牌区这一帧完全没动（极快摸切/4fps
         # 漏掉独立摸牌位）时，用来避免重复补录已经发过的自家打牌。
         self._last_own_dahai_t: float | None = None
         self._last_own_dahai_seen_t: float | None = None
+        self._unseen_own_discard: Event | None = None
 
     @classmethod
     def start_local(cls, header: RoundHeader, *, player_id: int = 0,
@@ -148,9 +149,12 @@ class FrameRuntime:
                 signals=FrameSignals(own=None, grids={}, own_events=[],
                                      river_events=[], t=t, frame=frame),
                 opp_hints=[], session=update)
-        im = img.convert("RGB")
+        im = img if img.mode == "RGB" else img.convert("RGB")
         sig = self.frame_stream.process(im, t=t, frame=frame,
                                         read_field=read_field)
+        if self.in_replay and sig.multiple_river_jumps:
+            # 跳巡后的明牌无法恢复中间的摸打顺序，交给外层重新等待局头。
+            return RuntimeUpdate(signals=sig, opp_hints=[], session=SessionUpdate())
         # 和牌结算面板可能被切成一副假牌。手牌布局已残缺且可见牌数
         # 严重不足时，交给自动换局计时，避免将面板当成副露继续推理。
         if (getattr(sig.own, "layout_incomplete", False)
@@ -212,6 +216,19 @@ class FrameRuntime:
         self._seen_self_calls = len(calls)
         rtracker = getattr(self.frame_stream, "river_tracker", None)
         removals = list(getattr(rtracker, "removals", []))
+        # 自家刚打出的牌可能在两帧之间被鸣走。只保留手牌独立确认、
+        # 牌河还没确认的这一打，最多到下一张弃牌。实际移除记录优先。
+        for ev in sig.own_events:
+            self._unseen_own_discard = (
+                ev if ev.kind == "dahai" and ev.actor == 0 and ev.conf >= 0.8
+                and ev.source == "own_hand" and ev.pai not in (None, "?") else None)
+        unseen = self._unseen_own_discard
+        if unseen is not None and (
+                t - unseen.t > 3.0 or resolved_opponent_events
+                or any(r.t >= unseen.t for r in removals)
+                or any(e.actor == 0 for e in sig.river_events)
+                or len(sig.river_events) > 1):
+            self._unseen_own_discard = None
         self_call_events = []
         handled_call_times: set[float] = set()
         for c in new_calls:
@@ -239,14 +256,19 @@ class FrameRuntime:
             if ev.kind != "dahai" or ev.actor not in _ACTOR_TO_SEAT:
                 continue
             seat = _ACTOR_TO_SEAT[ev.actor]
-            if seat in self._pending_opp_calls:
+            pending_call = self._pending_opp_calls.get(seat)
+            if pending_call and (self._unseen_own_discard is None
+                                 or pending_call.hint.t < self._unseen_own_discard.t):
                 continue
             # 快速吃碰时，副露区和第一打都已读清，手牌却还在理牌，
             # 可能再过一秒才达到连续收缩阈值。先核对被鸣走的牌，
             # 否则下面的早判会给这次强制手切多补一次摸牌。
             call = self._call_before_discard(im, seat, ev, curves, removals)
             if call is not None:
+                self._pending_opp_calls.pop(seat, None)
                 resolved_opponent_events.append(call)
+                continue
+            if pending_call:
                 continue
             prev_snap = self._opp_meld_snapshots[seat]
             # 加杠只可能发生在已有的三张明刻上；没有这种刻子时不必做
@@ -279,6 +301,8 @@ class FrameRuntime:
             except AttributeError:
                 pass
         self._opp_kakan_events = kakan_events
+        if sig.river_events:
+            self._unseen_own_discard = None
 
         # 牌河新增牌触发别家结构分类；别家结构跟踪器内部还有 0.45s 窗口。
         opening = self._opening_gap_hints(sig)
@@ -421,8 +445,14 @@ class FrameRuntime:
             cap = rem_t - 1e-6
             eager_cap = cap if eager_cap is None else min(eager_cap, cap)
         if isinstance(self.session, LiveSession):
+            waiting = {}
+            if isinstance(self.opp_tracker, OpponentStreamTracker):
+                reasons = self.opp_tracker.pending_discards()
+                waiting = {(SEAT_TO_ACTOR[seat], td): reason
+                           for (seat, td), reason in reasons.items()}
             update = self.session.advance(
-                t, allow_eager=allow_eager, eager_cap=eager_cap)
+                t, allow_eager=allow_eager, eager_cap=eager_cap,
+                pending_discards=waiting)
         else:
             update = self.session.advance(t)
         self.mark_processing_done()
@@ -499,6 +529,12 @@ class FrameRuntime:
         candidates = [(i, rem) for i, rem in enumerate(removals)
                       if i not in self._used_removal_idx and rem.seat != seat
                       and 0 < discard.t - rem.t <= 4.0]
+        unseen = self._unseen_own_discard
+        if (not candidates and unseen is not None and 0.05 < discard.t - unseen.t <= 3.0
+                and discard.conf >= 0.7):
+            # 仅用作配对候选，不写入真实的牌河移除记录。时间放在对手
+            # 强制首打之前，由下方完整的三张明牌与合法座次共同验证。
+            candidates.append((None, RiverRemoval("self", -1, unseen.pai, discard.t - 0.02)))
         if not candidates:
             return None
         try:
@@ -521,6 +557,9 @@ class FrameRuntime:
         if len(matches) != 1:
             return None
         idx, ev = matches[0]
+        if idx is None:
+            ev = replace(ev, conf=min(ev.conf, 0.8),
+                         evidence="牌河未拍到自家弃牌，手牌变化与新增三张副露完全匹配，鸣牌时刻为推断")
         self._accept_opponent_call(seat, ev, curr, idx)
         return ev
 
@@ -549,20 +588,20 @@ class FrameRuntime:
         still: dict[str, _PendingOpponentCall] = {}
         for seat, pending in self._pending_opp_calls.items():
             h = pending.hint
-            if t >= float(h.t) + deadline_after_hint:
-                if self._false_opponent_meld(seat, im, curves):
-                    self.opp_tracker.cancel_meld(seat)
-                    continue
-                failed.append(h)
-                continue
-            if t < pending.next_try:
+            # 低帧率时，“副露提示成熟”与“超时”之间可能没有下一帧。
+            # 先用当前画面做最后一次核对，再决定是否阻塞。
+            expired = t >= float(h.t) + deadline_after_hint
+            if not expired and t < pending.next_try:
                 still[seat] = pending
                 continue
             pending.next_try = t + self._opp_call_retry_sec
             try:
                 curr = self._read_meld_snapshot(im, seat, curves)
             except Exception:
-                still[seat] = pending
+                if expired:
+                    failed.append(h)
+                else:
+                    still[seat] = pending
                 continue
             if (not curr.added_since(
                     self._opp_meld_snapshots[seat])[1]
@@ -595,11 +634,13 @@ class FrameRuntime:
                 ev = resolve_opponent_call(
                     seat, self._opp_meld_snapshots[seat], curr, rem,
                     frame=frame)
-                if delay > 0.8 and ev is not None:
+                if (delay > 0.8 or expired) and ev is not None and ev.kind in ("chi", "pon"):
                     added, delta = curr.added_since(self._opp_meld_snapshots[seat])
-                    if (delta != 3 or ev.kind not in ("chi", "pon") or ev.pai != rem.pai
+                    if (delta != 3 or ev.pai != rem.pai
                             or sorted(added.elements()) != sorted((ev.pai, *ev.consumed))):
                         continue
+                elif delay > 0.8:
+                    continue
                 if ev is not None and ev.kind in (
                         "chi", "pon", "daiminkan", "ankan"):
                     key = abs(float(rem.t) - float(h.t))
@@ -611,6 +652,9 @@ class FrameRuntime:
                     t=float(h.t), frame=frame)
                 if ankan is not None:
                     best = (0.0, None, None, ankan)
+                elif expired:
+                    failed.append(h)
+                    continue
                 else:
                     still[seat] = pending
                     continue
@@ -619,17 +663,6 @@ class FrameRuntime:
             resolved.append(ev)
         self._pending_opp_calls = still
         return resolved, failed
-
-    def _false_opponent_meld(self, seat: str, im: Image.Image, curves=None) -> bool:
-        recovered = getattr(self.opp_tracker, "hand_recovered", None)
-        if recovered is None or not recovered(seat):
-            return False
-        try:
-            curr = self._read_meld_snapshot(im, seat, curves)
-        except Exception:
-            return False
-        _added, delta = curr.added_since(self._opp_meld_snapshots[seat])
-        return delta <= 0
 
     def _recover_fast_self_discards(self, sig, t: float, frame: int,
                                     extra_events=()) -> None:

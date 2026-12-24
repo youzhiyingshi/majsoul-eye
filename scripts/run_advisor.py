@@ -24,6 +24,7 @@ import json
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -157,13 +158,31 @@ def _open_check_splash(title: str):
         return None
 
 
+class FramePacer:
+    """局内有余量才提帧。耗时包含截图、推理和诊断缓存。"""
+    def __init__(self, fps: float | None = None):
+        self.fixed = None if fps is None else 1.0 / max(0.5, float(fps))
+        self.recent = deque(maxlen=4)
+
+    def period(self, spent: float, active: bool) -> float:
+        if self.fixed is not None:
+            return self.fixed
+        if not active or spent >= 0.180:
+            self.recent.clear()
+            return 0.25
+        self.recent.append(spent)
+        if len(self.recent) == 4 and sum(self.recent) <= 0.400:
+            return 0.20
+        return 0.25
+
+
 class AdvisorWorker(threading.Thread):
-    def __init__(self, *, overlay=None, fps: float = 4.0, player: int = 0,
+    def __init__(self, *, overlay=None, fps: float | None = None, player: int = 0,
                  stop_event: threading.Event, report_path: str | None = None,
                  max_errors: int = 3, log_sink=None, manual_capture=None):
         super().__init__(name="advisor-worker", daemon=True)
         self.overlay = overlay
-        self.fps = max(0.5, float(fps))
+        self.pacer = FramePacer(fps)
         self.player = int(player)
         self.stop_event = stop_event
         self.report = RoundReport()
@@ -229,7 +248,6 @@ class AdvisorWorker(threading.Thread):
         presenter = AdvicePresenter()
         self._emit(presenter.state())
         idx = 0
-        period = 1.0 / self.fps
         last_console = ""
         try:
             while not self.stop_event.is_set():
@@ -255,8 +273,9 @@ class AdvisorWorker(threading.Thread):
                         "warning", tick - t0)
                     self.stop_event.wait(1.0)
                     continue
-                img = ImageGrab.grab(bbox=win.bbox,
-                                     all_screens=True).convert("RGB")
+                img = ImageGrab.grab(bbox=win.bbox, all_screens=True)
+                if img.mode != "RGB":
+                    img = img.convert("RGB")
                 now = time.perf_counter() - t0
                 try:
                     proc_t0 = time.perf_counter()
@@ -310,6 +329,7 @@ class AdvisorWorker(threading.Thread):
                         self._emit(state, now)
                 idx += 1
                 spent = time.perf_counter() - tick
+                period = self.pacer.period(spent, upd.active and not upd.started)
                 if spent < period:
                     self.stop_event.wait(period - spent)
         finally:
@@ -376,7 +396,7 @@ def main(argv: list[str] | None = None, *, diagnostic_dir=None,
     # 必须在创建 Tk 窗口之前设置，否则高 DPI 下窗口坐标与截图坐标可能错位。
     winfind.enable_dpi_awareness()
     ap = argparse.ArgumentParser(description="本地 Mortal 实时建议 HUD")
-    ap.add_argument("--fps", type=float, default=4.0)
+    ap.add_argument("--fps", type=float, help="固定目标帧率，默认按耗时自动调整到 4 或 5 FPS")
     ap.add_argument("--player", type=int, default=0, choices=range(4))
     ap.add_argument("--x", type=int, default=40)
     ap.add_argument("--y", type=int, default=40)

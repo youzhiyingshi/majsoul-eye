@@ -462,6 +462,8 @@ class AutoRoundRuntime:
         self._runtime = self._runtime_factory(clean)
         self._current_header = clean.header
         self._in_replay = replay_controls_visible(im)
+        if isinstance(self._runtime, FrameRuntime):
+            self._runtime.in_replay = self._in_replay
         self._seen_play_since_start = False
         self._own_hidden_since = None
         self._transition_detector.reset()
@@ -499,7 +501,7 @@ class AutoRoundRuntime:
 
     def process(self, img: Image.Image, *, t: float, frame: int = -1,
                 read_field: bool = False) -> AutoUpdate:
-        im = img.convert("RGB")
+        im = img if img.mode == "RGB" else img.convert("RGB")
         # 牌谱切换观察座位会同时换掉整副暗手和相对庄位。先结束旧视角，
         # 让新视角从当前帧重新校验开局，避免把两家的手牌送进同一会话。
         switched = False
@@ -542,6 +544,10 @@ class AutoRoundRuntime:
 
         update = self._runtime.process(im, t=t, frame=frame,
                                        read_field=read_field)
+        if (self._in_replay and getattr(getattr(update, "signals", None),
+                                        "multiple_river_jumps", False)):
+            self.end_round()
+            return AutoUpdate(active=False, note="牌谱跳巡，本局结束，等待重新识别开局")
         blocked = bool(getattr(update.session, "blocked", False))
         if blocked:
             note = getattr(update.session, "note", "") or "Session 已阻塞"

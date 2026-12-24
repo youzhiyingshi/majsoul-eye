@@ -63,8 +63,10 @@ def run_checks(*, echo: Callable[[str], None] = print) -> list[tuple[str, str]]:
     # 3. 牌面分类器
     try:
         from majsoul_eye.vision import classifier
-        classifier.load_classifier()
-        item("PASS", "牌面 CNN 模型可加载")
+        if classifier.load_classifier().kind == "cnn":
+            item("PASS", "牌面 CNN 模型可加载")
+        else:
+            item("WARN", "未找到 models/tile_cls.pt，当前使用模板匹配。建议先运行 scripts/train_tile_cnn.py")
     except Exception as exc:
         item("FAIL", f"牌面模型加载失败：{exc}")
 

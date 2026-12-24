@@ -97,7 +97,7 @@ class OpponentCurveReader:
         return np.repeat(best.astype(np.float32) * 2.0, 2)
 
     def read(self, img: Image.Image) -> dict[str, np.ndarray]:
-        rgb = np.asarray(img.convert("RGB"))
+        rgb = np.asarray(img if img.mode == "RGB" else img.convert("RGB"))
         bgra = rgb[..., ::-1]
         out: dict[str, np.ndarray] = {}
         for seat in OPP_SEATS:
@@ -193,6 +193,28 @@ class OpponentStreamTracker:
 
     def ready(self, seat: str) -> bool:
         return self.state[seat].ready
+
+    def pending_discards(self) -> dict[tuple[str, float], str]:
+        """只报告仍在等待证据的弃牌，便于融合器限时等待及记录原因。"""
+        waiting = {}
+        for seat, st in self.state.items():
+            if not st.pending:
+                continue
+            if st.awaiting_post_call:
+                reason = "等待吃碰后的第一打"
+            elif st.rebase_waiting or st.awaiting_daiminkan:
+                reason = "副露后手牌宽度未重新确认"
+            elif st.meld_emitted:
+                reason = "等待确认副露"
+            elif not st.ready:
+                reason = "尚未取得稳定的手牌宽度"
+            else:
+                reason = "出牌后手牌被遮挡或仍在变化"
+            for td, _ in st.pending:
+                times = [t for t in self.times[seat][-20:] if t >= td]
+                gap = max((b - a for a, b in zip(times, times[1:])), default=0.0)
+                waiting[seat, td] = f"{reason}，判定窗口 {len(times)} 帧，最大间隔 {gap:.2f}s"
+        return waiting
 
     def schedule_discard(self, seat: str, t: float, frame: int = -1) -> None:
         if seat not in self.state:
@@ -311,7 +333,8 @@ class OpponentStreamTracker:
         # 首打可能与发牌动画相接。临近判定期限时，用最近三帧等宽的
         # 完整牌列标定，避免一帧早期遮挡让首打一直等不到结构事件。
         n = self.init_frames
-        if st.pending and self.times[seat][-1] - st.pending[0][0] >= self.after_window:
+        urgent = bool(st.pending) and self.times[seat][-1] - st.pending[0][0] >= self.after_window
+        if urgent:
             n = 3
         if (st.ready or st.awaiting_post_call
                 or len(self.curves[seat]) < n
@@ -320,7 +343,16 @@ class OpponentStreamTracker:
         # 用最新的 init_frames 帧，而不是开局的固定前几帧。开局余数为 69 时，
         # 对手手牌可能还在发牌动画里；只有最近这一段都已是完整 13 张，才锁定
         # 手牌区。否则会把残缺手牌的中位宽度当基准，整局无法恢复。
-        curves = np.stack(self.curves[seat][-n:])
+        recent = self.curves[seat][-n:]
+        if urgent:
+            # 首打期间可能间隔一帧全遮挡。只跳过完全没有牌背的帧，
+            # 不跳过宽度不符的观测，防止把真正收缩前后的两段手牌拼在一起。
+            recent = [curve for stamp, curve in zip(self.times[seat][-6:], self.curves[seat][-6:])
+                      if stamp >= max(st.init_since, self.times[seat][-1] - 2.5)
+                      and np.any(curve)][-n:]
+            if len(recent) < n:
+                return
+        curves = np.stack(recent)
         widths: list[float] = []
         for curve in curves:
             gs = OE._groups(curve, 40.0)

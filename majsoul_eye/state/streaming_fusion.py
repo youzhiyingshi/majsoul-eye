@@ -106,6 +106,11 @@ class StreamingFuser:
         limit = now - self.hold_sec - self.self_missing_grace
         horizon = safe
         for issue in result.issues:
+            if (issue.kind == "self_discard_without_river"
+                    and now - float(issue.t) < self.self_tolerance):
+                # 自家立直时手牌先变，横牌确认可能晚于 hold。过早提交的
+                # 普通弃牌无法在后续补成立直，最多等到自家配对窗口结束。
+                horizon = min(horizon, float(issue.t) - 1e-6)
             if (issue.blocking and issue.kind in self._GRACE_KINDS
                     and float(issue.t) > limit):
                 horizon = min(horizon, float(issue.t) - 1e-6)
@@ -134,7 +139,8 @@ class StreamingFuser:
                             result=result)
 
     def advance(self, now: float, *, allow_eager: bool = True,
-                eager_cap: float | None = None) -> StreamUpdate:
+                eager_cap: float | None = None,
+                pending_discards: dict[tuple[int, float], str] | None = None) -> StreamUpdate:
         """提交新事件。
 
         默认提交时间 <= now - hold_sec 的事件；eager 模式下如果全部已有
@@ -146,6 +152,16 @@ class StreamingFuser:
         result = self._fuse()
         safe = now - self.hold_sec
         safe = self._effective_horizon(result, now, safe)
+        if pending_discards:
+            for issue in result.issues:
+                if (issue.kind == "opponent_discard_missing_category"
+                        and (issue.actor, issue.t) in pending_discards
+                        and now - issue.t < self.hold_sec + 0.8):
+                    # 只为已排队的这一打多留约三帧。其推断摸牌也必须留在
+                    # 窗口内，防止补齐后顺序倒退或已提交下家的动作。
+                    limit = issue.t - 0.011
+                    safe = min(safe, limit)
+                    eager_cap = limit if eager_cap is None else min(eager_cap, limit)
         if not (self.eager and allow_eager):
             return self._release(result, safe)
         candidate = safe

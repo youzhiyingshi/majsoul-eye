@@ -18,6 +18,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+import cv2
 import numpy as np
 from PIL import Image
 
@@ -148,7 +149,7 @@ def rectify_river(img: Image.Image, seat: str) -> Image.Image:
     if seat not in SEATS:
         raise ValueError(f"未知座位：{seat}")
     area = getattr(layout, f"{seat.upper()}_RIVER_AREA")
-    out = layout.rectify(img.convert("RGB"), area, _RECT_SIZE[seat])
+    out = layout.rectify(img, area, _RECT_SIZE[seat])
     rotate = _ROTATE[seat]
     if rotate:
         out = out.rotate(rotate, expand=True)
@@ -279,35 +280,12 @@ def _glowing_tile_edge(crop: Image.Image) -> bool:
 
 def _components(mask: np.ndarray) -> list[tuple[int, int, int, int, int]]:
     """4 邻域连通域，返回 (x0, y0, x1, y1, 像素数)。"""
-    h, w = mask.shape
-    seen = np.zeros((h, w), dtype=bool)
-    out = []
-    for y in range(h):
-        for x in range(w):
-            if not mask[y, x] or seen[y, x]:
-                continue
-            stack = [(y, x)]
-            seen[y, x] = True
-            x0 = x1 = x
-            y0 = y1 = y
-            n = 0
-            while stack:
-                yy, xx = stack.pop()
-                n += 1
-                if xx < x0: x0 = xx
-                if xx > x1: x1 = xx
-                if yy < y0: y0 = yy
-                if yy > y1: y1 = yy
-                if yy > 0 and mask[yy - 1, xx] and not seen[yy - 1, xx]:
-                    seen[yy - 1, xx] = True; stack.append((yy - 1, xx))
-                if yy + 1 < h and mask[yy + 1, xx] and not seen[yy + 1, xx]:
-                    seen[yy + 1, xx] = True; stack.append((yy + 1, xx))
-                if xx > 0 and mask[yy, xx - 1] and not seen[yy, xx - 1]:
-                    seen[yy, xx - 1] = True; stack.append((yy, xx - 1))
-                if xx + 1 < w and mask[yy, xx + 1] and not seen[yy, xx + 1]:
-                    seen[yy, xx + 1] = True; stack.append((yy, xx + 1))
-            out.append((x0, y0, x1 + 1, y1 + 1, n))
-    return out
+    if not mask.size:
+        return []
+    # SAUF preserves the row-major order of the original flood fill.
+    _, _, stats, _ = cv2.connectedComponentsWithStatsWithAlgorithm(
+        np.ascontiguousarray(mask, dtype=np.uint8), 4, cv2.CV_32S, cv2.CCL_SAUF)
+    return [(x, y, x + w, y + h, n) for x, y, w, h, n in stats[1:].tolist()]
 
 
 def sideways_crop(canvas: Image.Image, seat: str, col: int, row: int):
@@ -427,6 +405,20 @@ def read_river_slots(
                     reused = True
         if occ >= OCCUPANCY_MIN and not reused:
             ranked = classify_one(upright)
+            if (seat == "self" and col == 5 and row >= 2 and ranked
+                    and ranked[0][1] < LOW_CONF and occ < 0.60):
+                # 第三排右端受透视影响，固定网格可能只裁到左半张牌。
+                # 依白色牌面右沿向左校正，复核结果须与原候选相符。
+                mask = tile_face_mask(upright)
+                cols = np.flatnonzero(mask.mean(axis=0) > 0.50)
+                if cols.size and cols[-1] < upright.width * 0.70:
+                    shift = min(upright.width // 2, upright.width - 1 - int(cols[-1]))
+                    x0, y0, x1, y1 = box
+                    aligned = canvas.crop((x0 - shift, y0, x1 - shift, y1))
+                    retry = classify_one(aligned)
+                    if (retry and retry[0][1] >= 0.75
+                            and retry[0][0] in {lab for lab, _ in ranked[:3]}):
+                        ranked, upright = retry, aligned
             if (seat in ("left", "right") and OCCUPANCY_MIN <= occ < 0.55
                     and ranked and ranked[0][1] < LOW_CONF and _glowing_tile_edge(upright)):
                 slots.append(RiverSlot(seat, idx, row, col, box, upright, 0.0, []))
@@ -457,9 +449,18 @@ def read_river_slots(
             # 四筒旋转后仍是两行两列，按竖牌分类也可能十分确定。
             four_dots = bool(ranked and ranked[0][0] == "4p")
             check_rotation = not ranked or ranked[0][1] < SIDEWAYS_CHECK_BELOW
-            if check_rotation or four_dots:
+            # 白板无方向纹理，横放时按竖牌分类也有接近 1 的置信度。
+            blank = bool(ranked and ranked[0][0] == "P")
+            if check_rotation or four_dots or blank:
                 side = sideways_crop(canvas, seat, col, row)
-                if (side is not None and four_dots and ranked[0][1] >= LOW_CONF
+                if (side is not None and blank and not check_rotation
+                        and side.width >= 1.35 * side.height
+                        and side.width >= 1.10 * upright.width):
+                    rotated = side.rotate(90, expand=True)
+                    retry = classify_one(rotated)
+                    if retry and retry[0][0] == "P" and retry[0][1] >= 0.9:
+                        sideways, upright = True, rotated
+                elif (side is not None and four_dots and ranked[0][1] >= LOW_CONF
                         and side.width >= 1.35 * side.height and has_four_dots(side)):
                     # 用完整横牌复核四个筒纹，保留原牌名和分数。旋转后的
                     # 紧裁图有时会把上下相邻的筒纹粘在一起，误认成二筒。

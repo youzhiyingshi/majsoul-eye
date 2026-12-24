@@ -206,6 +206,21 @@ class RiverTracker:
                                          if i != tail}, snap.t, snap.frame)
 
     @staticmethod
+    def _confirmed_tail(old: _Snapshot, pending: _Snapshot, snap: _Snapshot) -> bool:
+        """旧牌被手指短暂遮挡，末格连续读清，下一帧旧牌已恢复。"""
+        if (len(pending.key) != len(snap.key) or snap.key[:-1] != old.key
+                or pending.values.keys() != snap.values.keys() or not snap.key):
+            return False
+        order = snap.key[-1][0]
+        a, b = pending.values[order], snap.values[order]
+        if (order != max(old.values, default=-1) + 1 or a.label != b.label
+                or a.sideways != b.sideways or min(a.score, b.score) < 0.7):
+            return False
+        weak = [i for i, v in old.values.items() if pending.values[i].label != v.label]
+        return (len(weak) == 1 and pending.values[weak[0]].score < 0.35
+                and snap.values[weak[0]].score >= 0.7)
+
+    @staticmethod
     def _same_append(old: _Snapshot, pending: _Snapshot, snap: _Snapshot) -> bool:
         # 上一帧出牌动画在远处产生杂块，下一帧只剩一张真正的新牌。
         # 要求旧牌全部不变，紧接末尾的同一张新牌连续读清，当前帧无杂块。
@@ -264,6 +279,13 @@ class RiverTracker:
             if self._obscured_by_animation(seat, committed, snap):
                 return []
             snap = self._filter_weak_tail(seat, committed, snap)
+            n = len(committed.key)
+            next_order = max(committed.values, default=-1) + 1
+            if (seat == "self" and len(snap.key) > n and snap.key[:n] == committed.key
+                    and snap.key[n][0] > next_order):
+                # 立直选牌提示会盖住远处尚未使用的格子，且能持续数秒。
+                # 中间空着下一打的位置，不能把这些图标接到牌河里。
+                snap = _Snapshot(committed.key, committed.values, snap.t, snap.frame)
 
         if committed is not None and snap.key == committed.key:
             self._obscured_append.pop(seat, None)
@@ -310,9 +332,9 @@ class RiverTracker:
                     return []
         if pending is not None and snap.key == pending.key:
             self._pending_count[seat] += 1
-        elif (seat == "self" and committed is not None and pending is not None
-              and self._same_append(committed, pending, snap)):
-            # 自家还有独立的手牌事件可校验；别家仍按干净帧时刻判断摸切。
+        elif (committed is not None and pending is not None
+              and (self._confirmed_tail(committed, pending, snap)
+                   or (seat == "self" and self._same_append(committed, pending, snap)))):
             self._pending_count[seat] += 1
             self._pending[seat] = _Snapshot(snap.key, snap.values, pending.t, pending.frame)
         else:
@@ -324,8 +346,12 @@ class RiverTracker:
         # 一次鸣牌只能取走一张。出牌动画有时连续两帧挡住大半行，
         # 若立即按清空更新基线，画面恢复时新弃牌会和旧牌一起被吞掉。
         required_sec = self.min_stable_sec
-        if (committed is not None and len(committed.key) - len(snap.key) >= 2
-                and snap.values.keys() <= committed.values.keys()):
+        if (committed is not None
+                and len(committed.values.keys() - snap.values.keys()) >= 2
+                and (snap.values.keys() <= committed.values.keys()
+                     or max(snap.values) > max(committed.values) + 1)):
+            # 立直/吃碰立绘也会在远处“增加”孤立牌块。不能因为这些
+            # 假槽，就把连续两帧被遮挡的牌河当作新的稳定基线。
             required_sec = max(required_sec, 0.8)
         stable_enough = (
             self._pending_count[seat] >= self.min_stable_frames

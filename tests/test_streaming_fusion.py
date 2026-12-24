@@ -97,6 +97,14 @@ def main() -> int:
           lambda: any(i.kind == "self_discard_missing_tsumogiri"
                       for i in late_block.blocking_issues))
 
+    f6 = StreamingFuser(eager=True, self_tolerance=3)
+    f6.add_own([Event("dahai", actor=0, t=1, pai="8s", tsumogiri=False)])
+    check("自家手牌先变时等待立直动画结束", lambda: not f6.advance(3.1).events)
+    f6.add_river([Event("dahai", actor=0, t=2.87, pai="8s", sideways=True)])
+    out = f6.advance(3.43)
+    check("迟到的自家横牌仅提交一次并保留立直",
+          lambda: len(out.events) == 1 and out.events[0].sideways and not f6.flush().events)
+
     print("=" * 72)
     if _failures:
         print(f"FAIL {len(_failures)} 项：" + "；".join(_failures))

@@ -252,14 +252,23 @@ class LiveSession:
                              actions=actions, advice=advice)
 
     def advance(self, now: float, *, allow_eager: bool = True,
-                eager_cap: float | None = None) -> SessionUpdate:
+                eager_cap: float | None = None,
+                pending_discards: dict[tuple[int, float], str] | None = None) -> SessionUpdate:
         if self._blocked:
             return SessionUpdate(blocked=True,
                                  blocking_issues=list(self._blocking_issues),
                                  note=self._note)
         update = self._fuser.advance(
-            now, allow_eager=allow_eager and self._eager, eager_cap=eager_cap)
+            now, allow_eager=allow_eager and self._eager, eager_cap=eager_cap,
+            pending_discards=pending_discards)
         if update.blocking_issues:
+            for i, issue in enumerate(update.blocking_issues):
+                if issue.kind == "opponent_discard_missing_category":
+                    seat = {1: "下家", 2: "对家", 3: "上家"}.get(issue.actor, "别家")
+                    reason = (pending_discards or {}).get(
+                        (issue.actor, issue.t), "手牌跟踪队列中没有对应出牌")
+                    update.blocking_issues[i] = replace(
+                        issue, message=f"{seat}弃牌已识别，无法判断摸切或手切。{reason}")
             return self._block(
                 f"融合出现阻塞问题（{len(update.blocking_issues)} 条），暂停送入 Mortal",
                 update.blocking_issues)
