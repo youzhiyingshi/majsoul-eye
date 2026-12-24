@@ -100,6 +100,7 @@ class SessionUpdate:
     blocked: bool = False
     blocking_issues: list[FusionIssue] = field(default_factory=list)
     note: str = ""
+    advice_event: Event | None = None
 
 
 class LiveSession:
@@ -227,6 +228,7 @@ class LiveSession:
         if len(new_mjai) != len(expanded):
             return self._block("mjai 新增事件数量不符，历史事件可能被回写")
         actions: list[dict[str, Any]] = []
+        advice_event = None
         for i, (ev, item) in enumerate(zip(expanded, new_mjai)):
             try:
                 reply = self._exchange(item)
@@ -245,11 +247,12 @@ class LiveSession:
             if reply and (reply.get("type") not in (None, "none")
                           or reply.get("can_call")):
                 actions.append(reply)
+                advice_event = ev
         self._last_event_t = max(ev.t for ev in expanded)
         advice = actions[-1] if actions else None
         return SessionUpdate(events=list(new_events),
                              committed_events=list(expanded),
-                             actions=actions, advice=advice)
+                             actions=actions, advice=advice, advice_event=advice_event)
 
     def advance(self, now: float, *, allow_eager: bool = True,
                 eager_cap: float | None = None,

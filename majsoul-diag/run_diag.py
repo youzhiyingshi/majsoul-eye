@@ -48,6 +48,7 @@ _ORIG_ADVANCE = None
 _ORIG_FLUSH = None
 _ORIG_INTERRUPT = None
 _DUMP_INDEX = 0
+_PERFORMANCE = None
 
 
 def _say(message):
@@ -316,7 +317,12 @@ def _summary_lines(records, issues, now, context):
 
 def _snapshot():
     with _LOCK:
-        return list(_RING)
+        items = list(_RING)
+    if _PERFORMANCE is None:
+        return items
+    timings = _PERFORMANCE.snapshot()
+    return [(dict(rec, performance=timings.get((rec["frame"], rec["t"]))), img)
+            for rec, img in items]
 
 
 def _dump_failure(now, issues, context):
@@ -461,18 +467,54 @@ def _close_log():
 atexit.register(_close_log)
 
 
+def _instrument(monitor):
+    from majsoul_eye.mortal.client import MortalHost
+    from majsoul_eye.state import frame_stream as fs
+    from majsoul_eye.state.live_session import LiveSession
+    from majsoul_eye.state.opponent_stream import OpponentCurveReader, OpponentStreamTracker
+    from majsoul_eye.state.streaming_fusion import StreamingFuser
+    from majsoul_eye.vision.field_reader import FieldReader
+
+    for owner, method, metric in (
+        (fs.own_hand, "read_own_hand", "hand_ms"),
+        (fs.OwnHandTracker, "update", "hand_ms"),
+        (fs.river_grid, "read_river_grid", "river_ms"),
+        (fs.RiverTracker, "update", "river_ms"),
+        (OpponentCurveReader, "read", "opponent_ms"),
+        (OpponentStreamTracker, "update", "opponent_ms"),
+        (FieldReader, "read", "field_ms"),
+        (StreamingFuser, "advance", "fusion_ms"),
+        (LiveSession, "add_own", "submit_ms"),
+        (LiveSession, "add_opp", "submit_ms"),
+        (MortalHost, "acquire", "host_wait_ms"),
+        (LiveSession, "_exchange", "mortal_ms"),
+        (sys.modules[__name__], "_log_frame", "diag_ms"),
+        (sys.modules[__name__], "_own_cache_info", "diag_ms"),
+    ):
+        setattr(owner, method, monitor.timed(metric, getattr(owner, method)))
+
+
 def main(argv=None):
+    global _PERFORMANCE
     install()
     _say(f"[diag] output: {OUT_DIR}")
     _say(f"[diag] frames: {FRAMES_LOG}")
     _say("[diag] run_advisor starting with diagnostics")
     from scripts import run_advisor
+    from majsoul_eye.performance import PerformanceMonitor
+    _PERFORMANCE = PerformanceMonitor(OUT_DIR, capacity=RING_FRAMES * 2)
+    _instrument(_PERFORMANCE)
+    _say(f"[diag] performance: {OUT_DIR / 'performance.jsonl'}")
     args = list(sys.argv[1:] if argv is None else argv)
     report = REPO / "out" / "advisor_report.json"
     before = report.stat().st_mtime_ns if report.exists() else None
     try:
-        return run_advisor.main(args, diagnostic_dir=OUT_DIR, diagnostic_snapshot=_snapshot)
+        return run_advisor.main(args, diagnostic_dir=OUT_DIR, diagnostic_snapshot=_snapshot,
+                                performance=_PERFORMANCE)
     finally:
+        _PERFORMANCE.close()
+        if _PERFORMANCE.error:
+            _say(f"[diag] 性能记录失败：{_PERFORMANCE.error}")
         _close_log()
         # 主程序默认覆盖上一轮报告。保留启动入口兼容性，并将本次新写的
         # 报告和截图放在同一目录。显式指定 --report 时遵循调用方路径。

@@ -67,6 +67,7 @@ class AdviceOverlay:
 
         self._tk = tk
         self._closed = False
+        self._performance = None
         self._queue: queue.Queue[tuple[HudState, float]] = queue.Queue()
         self.root = tk.Tk()
         self.root.overrideredirect(True)
@@ -173,6 +174,12 @@ class AdviceOverlay:
         x0, y0, wx, wy = self._drag_origin
         self.root.geometry(f"+{wx + event.x_root - x0}+{wy + event.y_root - y0}")
 
+    def enable_performance(self, monitor):
+        self._performance = monitor
+        self._footer.configure(fg="#a9bed4", anchor="w", justify="left")
+        height = self.root.winfo_height() + 2 * self._history_font.metrics("linespace") + 4
+        self.root.geometry(f"{self.root.winfo_width()}x{height}")
+
     def push(self, state: HudState, t: float = 0.0) -> None:
         if not self._closed:
             self._queue.put((state, float(t)))
@@ -207,11 +214,16 @@ class AdviceOverlay:
         latest = None
         while True:
             try:
-                latest = self._queue.get_nowait()[0]
+                item = self._queue.get_nowait()
+                if latest is not None and self._performance:
+                    self._performance.display(latest[1], skipped=True)
+                latest = item
             except queue.Empty:
                 break
         if latest is not None:
-            self._apply(latest)
+            self._apply(latest[0])
+            if self._performance:
+                self._footer.configure(text=self._performance.display(latest[1]))
         try:
             self.root.after(60, self._poll)
         except Exception:

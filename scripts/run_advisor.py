@@ -179,7 +179,7 @@ class FramePacer:
 class AdvisorWorker(threading.Thread):
     def __init__(self, *, overlay=None, fps: float | None = None, player: int = 0,
                  stop_event: threading.Event, report_path: str | None = None,
-                 max_errors: int = 3, log_sink=None, manual_capture=None):
+                 max_errors: int = 3, log_sink=None, manual_capture=None, performance=None):
         super().__init__(name="advisor-worker", daemon=True)
         self.overlay = overlay
         self.pacer = FramePacer(fps)
@@ -190,6 +190,7 @@ class AdvisorWorker(threading.Thread):
         self.max_errors = int(max_errors)
         self.log_sink = log_sink
         self.manual_capture = manual_capture
+        self.performance = performance
         self._log_presenter = EventLogPresenter()
         self._status_key = ""
 
@@ -279,16 +280,21 @@ class AdvisorWorker(threading.Thread):
                         "warning", tick - t0)
                     self.stop_event.wait(1.0)
                     continue
+                capture_start = time.perf_counter()
                 img = ImageGrab.grab(bbox=win.bbox, all_screens=True)
                 if img.mode != "RGB":
                     img = img.convert("RGB")
                 now = time.perf_counter() - t0
+                if self.performance:
+                    self.performance.begin(idx, now, t0, tick, capture_start)
                 try:
                     proc_t0 = time.perf_counter()
                     upd = manager.process(img, t=now, frame=idx)
                     self.report.add_timing(
                         (time.perf_counter() - proc_t0) * 1000.0)
                 except Exception as exc:
+                    if self.performance:
+                        self.performance.failed(str(exc))
                     reset = guard.failure()
                     self._emit(HudState(
                         "雀魂眼 · 运行错误",
@@ -326,6 +332,8 @@ class AdvisorWorker(threading.Thread):
                         self.manual_capture.record(img, upd, state, t=now, frame=idx)
                     except Exception as exc:
                         self._log([LogLine(now, f"暂存报错画面失败 · {exc}", "warning")])
+                if self.performance:
+                    self.performance.finish(upd, self.overlay is not None)
                 if self.overlay is not None:
                     self.overlay.push(state, now)
                 else:
@@ -394,7 +402,7 @@ def _demo_log_lines() -> list[LogLine]:
 
 
 def main(argv: list[str] | None = None, *, diagnostic_dir=None,
-         diagnostic_snapshot=None) -> int:
+         diagnostic_snapshot=None, performance=None) -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
@@ -542,11 +550,14 @@ def main(argv: list[str] | None = None, *, diagnostic_dir=None,
                                  "good" if success else "danger"))
 
         overlay.enable_capture(capture, notify_save)
+        if performance:
+            overlay.enable_performance(performance)
     worker = AdvisorWorker(overlay=overlay, fps=args.fps,
                            player=args.player, stop_event=stop,
                            report_path=args.report,
                            max_errors=args.max_errors,
-                           log_sink=log_sink, manual_capture=capture)
+                           log_sink=log_sink, manual_capture=capture,
+                           performance=performance)
     worker.start()
     try:
         if overlay is not None:
