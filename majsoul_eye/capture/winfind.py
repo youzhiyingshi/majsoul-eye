@@ -8,6 +8,7 @@ user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ctypes.c_void_p(-4)
+_dpi_enabled = False
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
 # 回调类型定义
@@ -39,12 +40,16 @@ class Window:
 
 
 def enable_dpi_awareness() -> None:
-    """开启进程 DPI 感知"""
+    """进程只需成功设置一次，重复调用 Windows API 会报拒绝访问。"""
+    global _dpi_enabled
+    if _dpi_enabled:
+        return
     try:
         user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
         user32.SetProcessDpiAwarenessContext.argtypes = [wintypes.HANDLE]
         ok = user32.SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
         if ok:
+            _dpi_enabled = True
             return
         print("[warn] SetProcessDpiAwarenessContext 返回失败")
     except Exception as exc:
@@ -54,6 +59,7 @@ def enable_dpi_awareness() -> None:
         user32.SetProcessDPIAware.restype = wintypes.BOOL
         ok = user32.SetProcessDPIAware()
         if ok:
+            _dpi_enabled = True
             return
         print("[warn] SetProcessDPIAware 返回失败")
     except Exception as exc:

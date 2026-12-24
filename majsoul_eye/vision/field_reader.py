@@ -13,6 +13,8 @@
 from __future__ import annotations
 
 import copy
+import inspect
+from functools import partial
 import re
 import threading
 from dataclasses import dataclass, field
@@ -154,12 +156,15 @@ def _table_ocr():
     ocr = RapidOCR(intra_op_num_threads=1, inter_op_num_threads=1)
     # 旧版 RapidOCR 接受以上参数但不会传给 ONNX Runtime。只为这种
     # 版本重建当前 reader 的推理会话，不修改第三方模块或系统配置。
-    for model, attr in ((ocr.text_detector, "infer"), (ocr.text_recognizer, "session"),
-                        (getattr(ocr, "text_cls", None), "infer")):
+    for name, attr in (("text_detector", "infer"), ("text_recognizer", "session"),
+                       ("text_cls", "infer")):
+        model = getattr(ocr, name, None)
         wrapper = getattr(model, attr, None)
         session = getattr(wrapper, "session", None)
         path = getattr(session, "_model_path", None)
-        if not path:
+        if (not isinstance(path, str) or not path
+                or not callable(getattr(session, "get_session_options", None))
+                or not callable(getattr(session, "get_providers", None))):
             continue
         options = session.get_session_options()
         if options.intra_op_num_threads == 1:
@@ -182,15 +187,38 @@ class FieldReader:
         # RapidOCR / 分类器不会被两个线程同时调用。
         self._lock = threading.Lock()
 
-    def _ensure(self):
+    def _ensure_ocr(self):
         if self._ocr is None:
             self._ocr = _table_ocr()
         if self._digit_ocr is None:
             # 固定位置的数字和整块场况串行识别，复用同一个文字模型。
-            self._digit_ocr = copy.copy(self._ocr)
-            self._digit_ocr.use_text_det = False
-            self._digit_ocr.use_angle_cls = False
-            self._digit_ocr.text_score = 0.05
+            if "use_det" in inspect.signature(self._ocr.__call__).parameters:
+                self._digit_ocr = partial(self._ocr, use_det=False, use_cls=False)
+            else:
+                digit = copy.copy(self._ocr)
+                digit.use_text_det = False
+                digit.use_angle_cls = False
+                digit.text_score = 0.05
+                self._digit_ocr = digit
+
+    def check_ocr(self):
+        """用合成分数验证实际推理，不需要本地截图或牌面模型。"""
+        import cv2
+        self._ensure_ocr()
+        sample = np.zeros((160, 320, 3), dtype=np.uint8)
+        for y in (65, 135):
+            cv2.putText(sample, "25000", (35, y), cv2.FONT_HERSHEY_SIMPLEX,
+                        1.5, (255, 255, 255), 3, cv2.LINE_AA)
+        rows, _ = self._ocr(sample)
+        if not any(len(row) == 3 and str(row[1]).strip() == "25000"
+                   for row in (rows or [])):
+            raise RuntimeError("场况整图未识别出测试分数 25000")
+        rows, _ = self._digit_ocr(sample[:80])
+        if not any(str(row[-2]).strip() == "25000" for row in (rows or [])):
+            raise RuntimeError("单行数字未识别出测试分数 25000")
+
+    def _ensure(self):
+        self._ensure_ocr()
         if self._clf is None:
             self._clf = classifier.load_classifier()
 
@@ -220,9 +248,9 @@ class FieldReader:
         big = c.resize((c.width * 4, c.height * 4), Image.LANCZOS)
         res, _ = self._digit_ocr(np.asarray(big))
         for row in (res or []):
-            text = str(row[1]).strip()
+            text = str(row[-2]).strip()
             if text.isdigit():
-                return int(text), float(row[2])
+                return int(text), float(row[-1])
         return None, 0.0
 
     @staticmethod
@@ -246,8 +274,8 @@ class FieldReader:
         res, _ = self._digit_ocr(np.asarray(big))
         best_text, best_score = "", 0.0
         for row in (res or []):
-            text = str(row[1]).strip()
-            score = float(row[2])
+            text = str(row[-2]).strip()
+            score = float(row[-1])
             if score > best_score:
                 best_text, best_score = text, score
         return best_text, best_score
@@ -392,6 +420,11 @@ class FieldReader:
         out.bakaze = center.bakaze
         out.kyoku = center.kyoku
         out.scores = center.scores
+        # 标准起始分已经合计十万点。发牌动画会让供托 0 被低置信度读成 8。
+        if (out.kyoku == 1 and out.bakaze in (None, "E") and out.honba == 0
+                and out.scores == (25000,) * 4 and out.conf["kyotaku"] < 0.3):
+            out.kyotaku = 0
+            out.issues = [issue for issue in out.issues if issue != "供托计数未识别"]
         out.remaining = center.remaining
         out.conf.update(center.conf)
         out.raw_texts.extend(center.raw_texts)

@@ -13,7 +13,7 @@ import sys
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
-from PIL import Image
+from importlib.metadata import version
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
@@ -70,17 +70,16 @@ def run_checks(*, echo: Callable[[str], None] = print) -> list[tuple[str, str]]:
     except Exception as exc:
         item("FAIL", f"牌面模型加载失败：{exc}")
 
-    # 4. 场况 OCR（有样例截图时实际跑一次）
-    shot = REPO_ROOT / "out" / "shot12.png"
-    if shot.exists():
-        try:
-            from majsoul_eye.vision.field_reader import FieldReader
-            obs = FieldReader().read(Image.open(shot).convert("RGB"))
-            item("PASS", f"场况 OCR 可用（缺字段：{obs.missing() or '无'}）")
-        except Exception as exc:
-            item("FAIL", f"场况 OCR 失败：{exc}")
-    else:
-        item("WARN", "缺少 out/shot12.png，跳过场况 OCR 实测")
+    # 4. 新安装也必须实际执行两种 OCR 推理。
+    installed = "未知"
+    try:
+        installed = version("rapidocr-onnxruntime")
+        from majsoul_eye.vision.field_reader import FieldReader
+        FieldReader().check_ocr()
+        item("PASS", f"RapidOCR {installed} 场况整图和单行数字实测通过")
+    except Exception as exc:
+        item("FAIL", f"RapidOCR {installed} 场况识别失败：{exc}。请在项目根目录运行 "
+             r".\.venv\Scripts\python.exe -m pip install -r requirements.txt")
 
     # 5. 本地 Mortal 握手（真实启动一次）
     try:

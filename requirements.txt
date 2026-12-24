@@ -1,9 +1,9 @@
-# 屏幕识别与录像读取
+# Screen capture and video
 numpy>=2.0
 pillow>=11.0
 opencv-python>=4.10
 imageio-ffmpeg>=0.5
 
-# 牌面识别与场况 OCR
+# Tile classifier and table OCR
 torch>=2.5
-rapidocr_onnxruntime>=1.2.3
+rapidocr-onnxruntime==1.2.3

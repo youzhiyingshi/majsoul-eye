@@ -29,6 +29,14 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
+如果默认下载源过慢，可以改用以下镜像安装相同的依赖。两种安装方式任选一种即可。
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt -i https://mirrors.aliyun.com/pypi/simple/
+```
+
+项目已固定使用 `rapidocr-onnxruntime==1.2.3`。从旧版升级时，请先关闭程序，在原项目目录重新执行上面的 `pip install -r requirements.txt` 命令。无需删除虚拟环境或重新训练已有的牌面模型。
+
 ### 2. 准备牌面模型
 
 源码仓库不包含训练好的权重。如果已有可信的配套模型，将它放在 `models/tile_cls.pt` 即可。否则使用仓库内的 37 张牌面素材训练一次。
@@ -49,6 +57,23 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup_mortal.ps1
 ```
 
 打开雀魂后再自检，方便核对窗口尺寸。出现 `FAIL` 时先处理失败项。未找到窗口或尺寸不符可能只显示 `WARN`，但会影响实际采集。
+
+请确认自检中有以下两项。OCR 自检会在内存中生成测试分数，分别运行整图和单行识别。无需下载任何私人截图，也无需准备 `out/shot12.png`。
+
+```text
+[PASS] 牌面 CNN 模型可加载
+[PASS] RapidOCR 1.2.3 场况整图和单行数字实测通过
+```
+
+如果出现 `text_detector` 属性错误或 OCR 自检失败，桌面启动器会停止启动。请在项目根目录执行以下命令，然后重新打开程序。
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install --force-reinstall --no-deps rapidocr-onnxruntime==1.2.3
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe scripts\check_setup.py
+```
+
+自检通过后，从四人牌谱的东一局发牌前开始正常播放。日志应显示开局、庄家和四家分数。若仍在等待，请在发牌完成时点击“保存报错”，并保留启动日志。OCR 自检只验证本机推理功能，窗口遮挡、画面尺寸和牌面设置仍会影响实际识别。
 
 ## 日常使用
 

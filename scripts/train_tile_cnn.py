@@ -200,7 +200,7 @@ def main() -> int:
             loss = loss_fn(model(xb), yb)
             loss.backward()
             opt.step()
-            total += float(loss) * len(xb)
+            total += loss.item() * len(xb)
         sched.step()
 
         model.eval()

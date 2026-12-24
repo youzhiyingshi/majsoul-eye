@@ -414,10 +414,7 @@ class AutoRoundRuntime:
                 pass
         warm = getattr(field_reader, "warm_up", None)
         if callable(warm):
-            try:
-                warm()
-            except Exception:
-                pass
+            warm()
         launcher = str(REPO_ROOT / "scripts" / "mortal_local.cmd")
         # 在后台预热 Mortal，跨局复用同一个进程：避免每局开局时在采集
         # 线程里同步等 torch/权重加载，期间漏掉整段对局。

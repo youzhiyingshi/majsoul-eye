@@ -46,6 +46,7 @@ if ($Force -or -not (Test-Path (Join-Path $PyDir "Lib\site-packages\pip"))) {
     $getPip = Join-Path $PyDir "get-pip.py"
     Invoke-WebRequest -Uri "https://bootstrap.pypa.io/get-pip.py" -OutFile $getPip -UseBasicParsing -TimeoutSec 180
     & $PyExe $getPip --no-warn-script-location
+    if ($LASTEXITCODE -ne 0) { throw "pip 安装失败" }
 }
 
 Write-Host "[3/6] 安装基础依赖..."
@@ -54,8 +55,8 @@ Write-Host "[3/6] 安装基础依赖..."
 if ($LASTEXITCODE -ne 0) { throw "基础依赖安装失败" }
 
 $torchOk = $false
-if (-not $Force) {
-    & $PyExe -c "import torch, numpy; print('torch', torch.__version__, 'numpy', numpy.__version__)" 2>$null
+if (-not $Force -and (Test-Path (Join-Path $PyDir "Lib\site-packages\torch\__init__.py"))) {
+    & $PyExe -c "import torch, numpy; print('torch', torch.__version__, 'numpy', numpy.__version__)"
     $torchOk = ($LASTEXITCODE -eq 0)
 }
 if (-not $torchOk) {

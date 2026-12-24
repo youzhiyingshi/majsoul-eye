@@ -242,7 +242,13 @@ class AdvisorWorker(threading.Thread):
                 player_id=self.player, field_reader=field_reader,
                 timeout=120.0)
 
-        manager = new_manager()
+        try:
+            manager = new_manager()
+        except Exception as exc:
+            self._log([LogLine(time.perf_counter() - t0, f"启动失败：{exc}", "danger")])
+            self._emit(HudState("雀魂眼 · 启动失败", "识别环境初始化失败",
+                                f"{exc}，请运行 scripts/check_setup.py", tone="danger"))
+            return
         self._log([LogLine(time.perf_counter() - t0,
                            "就绪：等待下一局发牌", "muted")])
         presenter = AdvicePresenter()
