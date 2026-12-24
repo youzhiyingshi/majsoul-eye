@@ -172,6 +172,16 @@ class PerformanceMonitor:
         row.update(active=update.active, started=update.started, blocked=update.blocked,
                    note=update.note, work_ms=_ms(now-self.tick),
                    ready_fps=self._fps(self.ready, now))
+        opening = getattr(update, "opening_ocr", None)
+        if opening:
+            row["opening_ocr"] = opening
+            if "missing" in opening:
+                row["field_missing"] = opening["missing"]
+        signals = getattr(update.runtime_update, "signals", None)
+        if signals is not None:
+            row["hand_cache_hit"] = getattr(signals, "hand_cache_hit", False)
+            row["draw_status"] = getattr(signals, "draw_status", None)
+            row["pending_river_t"] = getattr(signals, "pending_river_t", None)
         session = getattr(update.runtime_update, "session", None)
         ev = getattr(session, "advice_event", None)
         if ev is not None and self.reply and self.reply[0] is session.advice:
@@ -183,6 +193,26 @@ class PerformanceMonitor:
             confirmed = self.confirmed.get((ev.kind, ev.actor, ev.t))
             if confirmed is not None:
                 row.update(confirm_ms=_ms(confirmed-onset), wait_ms=_ms(sent-confirmed))
+            if ev.kind == "tsumo" and ev.actor == 0:
+                # 已取用的各帧按阶段汇总；同一帧可以既命中手牌缓存又等待牌河。
+                causes = {}
+                for prev in [*self.history, row]:
+                    if prev["t"] < round(ev.t, 3):
+                        continue
+                    gates = prev.get("gates") or {}
+                    flags = [prev.get("draw_status")]
+                    if prev.get("hand_cache_hit"):
+                        flags.append("hand_cache_hit")
+                    if prev.get("pending_river_t") is not None:
+                        flags.append("river_pending")
+                    if gates.get("pending"):
+                        flags.append("opponent_pending")
+                    if gates.get("eager") is False or gates.get("cap") is not None:
+                        flags.append("commit_guard")
+                    for flag in flags:
+                        if flag:
+                            causes[flag] = causes.get(flag, 0) + 1
+                row["draw_wait_frames"] = causes
         if not update.active or update.started:
             self.confirmed.clear()
         for event in getattr(session, "committed_events", ()):

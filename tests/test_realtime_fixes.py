@@ -137,6 +137,25 @@ def main() -> int:
     # 4) FrameRuntime 在失步/采集停顿时暂停本局，而不是继续给建议。
     img = Image.new("RGB", (8, 8))
     clean = FrameSignals(own=None, grids={}, own_events=[], river_events=[])
+    from majsoul_eye.state.call_stream import CallCandidate, RiverRemoval
+    for delayed in (True, False):
+        stream = _FrameStream([clean, clean, clean])
+        stream.river_tracker = SimpleNamespace(removals=[])
+        stream.own_tracker.call_candidates.append(
+            CallCandidate(1., 1, (), (), ("1s", "2s"), ("3s", "1s", "2s")))
+        stream.own_tracker.meld_candidates.append((1., 13, 11))
+        session = _Session()
+        runtime = FrameRuntime(session, frame_stream=stream, curve_reader=_Curve(),
+                               opp_tracker=_Opp())
+        runtime.process(img, t=1.3)
+        assert not any(events for _, events in session.added)
+        if delayed:
+            stream.river_tracker.removals.append(RiverRemoval("left", 7, "3s", 1.67))
+        runtime.process(img, t=1.7)
+        runtime.process(img, t=2.2)
+        assert [ev.kind for _, events in session.added for ev in events] == [
+            "chi" if delayed else "meld"]
+
     fs = _FrameStream([clean, clean, clean])
     sess = _Session()
     rt = FrameRuntime(sess, frame_stream=fs, curve_reader=_Curve(),

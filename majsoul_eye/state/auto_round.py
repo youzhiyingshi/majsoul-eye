@@ -16,6 +16,8 @@
 from __future__ import annotations
 
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, wait
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -57,6 +59,7 @@ class AutoUpdate:
     runtime_update: Any = None
     clean: CleanStart | None = None
     note: str = ""
+    opening_ocr: dict | None = None
 
     @property
     def advice(self):
@@ -258,6 +261,7 @@ class LateStartDetector:
             self._last_error = str(exc)
             return None
         if obs.missing() or obs.oya is None:
+            self._last_error = "；".join(obs.issues)
             return None
         plan = plan_late_start(own, grids, int(obs.oya))
         if plan is None:
@@ -277,10 +281,13 @@ class LateStartDetector:
 
 class CleanStartDetector:
     def __init__(self, field_reader=None, *, stable_sec: float = 0.35,
-                 field_retry_sec: float = 0.25):
+                 field_retry_sec: float = 0.25, background: bool = False):
         if stable_sec < 0 or field_retry_sec < 0:
             raise ValueError("stable_sec / field_retry_sec 必须非负")
         self._field_reader = field_reader
+        self._pool = ThreadPoolExecutor(1, thread_name_prefix="opening-ocr") if background else None
+        self._job = None
+        self.ocr_status = None
         self.stable_sec = float(stable_sec)
         self.field_retry_sec = float(field_retry_sec)
         self._key: tuple[str, ...] | None = None
@@ -294,7 +301,17 @@ class CleanStartDetector:
     def error(self) -> str:
         return self._error
 
+    def close(self):
+        self.reset()
+        if self._pool:
+            self._pool.shutdown(wait=True, cancel_futures=True)
+            self._pool = None
+
     def reset(self) -> None:
+        if self._job is not None:
+            self._job.cancel()
+            self._job = None
+        self.ocr_status = None
         self._key = None
         self._since = 0.0
         self._field = None
@@ -308,64 +325,72 @@ class CleanStartDetector:
             self._field_reader = FieldReader()
         return self._field_reader
 
+    @staticmethod
+    def _read(reader, img):
+        started = time.perf_counter()
+        obs = reader.read(img)
+        return obs, round((time.perf_counter()-started)*1000, 2)
+
     def update(self, img: Image.Image, own: OwnHandObservation, grids, *,
                t: float, frame: int = -1) -> CleanStart | None:
         t = float(t)
+        self.ocr_status = None
         if not _is_clean_start(own, grids) or not _confident_hand(own):
-            self._key = None
-            self._since = t
-            self._field = None
-            self._last_try = float("-inf")
-            self._emitted_key = None
+            self.reset()
             return None
-
         key = tuple(own.hand_tiles)
         if key != self._key:
-            self._key = key
-            self._since = t
-            self._field = None
-            self._last_try = float("-inf")
-            self._emitted_key = None
+            self.reset()
+            self._key, self._since = key, t
         if key == self._emitted_key:
             return None
-        if t - self._since < self.stable_sec:
-            # 新局发完牌时中央余牌数是 69；若本帧手牌/牌河干净且场况
-            # 完整，这个信号足够强，无需再等 stable_sec 的干净窗口。
-            if t - self._last_try >= self.field_retry_sec:
+
+        try:
+            result = None
+            if self._job is not None:
+                if not self._job.done():
+                    self.ocr_status = {"state": "pending"}
+                    return None
+                job, self._job = self._job, None
+                result = job.result()
+            elif t - self._last_try >= self.field_retry_sec:
                 self._last_try = t
-                try:
-                    obs = self._ensure_reader().read(img.convert("RGB"))
-                    self._field = (obs if self._field is None
-                                   else self._field.fill_from(obs))
-                    self._error = ""
-                except Exception as exc:
-                    self._error = str(exc)
-                if (self._field is not None
-                        and self._field.remaining == 69
-                        and not self._field.missing()):
-                    header = self._field.to_header(list(own.hand_tiles))
-                    self._emitted_key = key
-                    return CleanStart(header=header, field=self._field,
-                                      own=own, t=t, frame=int(frame),
-                                      drew_initial=own.drawn is not None)
+                reader = self._ensure_reader()
+                if self._pool is not None:
+                    self._job = self._pool.submit(self._read, reader, img.copy())
+                    # 庄家可能立即首打，给快速路径一次短暂的完成窗口。
+                    if own.drawn is not None:
+                        wait([self._job], timeout=.10)
+                    if not self._job.done():
+                        self.ocr_status = {"state": "pending"}
+                        return None
+                    job, self._job = self._job, None
+                    result = job.result()
+                else:
+                    result = self._read(reader, img)
+            if result is not None:
+                obs, duration = result
+                self.ocr_status = {"state": "done", "ms": duration,
+                                   "missing": obs.missing(), "issues": obs.issues}
+                self._field = obs if self._field is None else self._field.fill_from(obs)
+                self._error = "；".join(obs.issues) if self._field.missing() else ""
+        except Exception as exc:
+            self._error = str(exc)
+            self.ocr_status = {"state": "error", "error": self._error}
             return None
 
-        if t - self._last_try >= self.field_retry_sec:
-            self._last_try = t
-            try:
-                obs = self._ensure_reader().read(img.convert("RGB"))
-                self._field = obs if self._field is None else self._field.fill_from(obs)
-                self._error = ""
-            except Exception as exc:
-                self._error = str(exc)
-
         if self._field is None or self._field.missing():
+            return None
+        if sum(self._field.scores) + 1000*self._field.kyotaku != 100000:
+            self._field = None
+            self._error = "开局分数和供托不符，正在重新识别"
+            return None
+        if self._field.remaining != 69 and t - self._since < self.stable_sec:
             return None
         header = self._field.to_header(list(own.hand_tiles))
         self._emitted_key = key
         return CleanStart(header=header, field=self._field, own=own,
-                          t=t, frame=int(frame),
-                          drew_initial=own.drawn is not None)
+                          t=t, frame=int(frame), drew_initial=own.drawn is not None)
 
 
 class AutoRoundRuntime:
@@ -433,6 +458,8 @@ class AutoRoundRuntime:
 
         if "watch_stream_factory" not in kwargs:
             kwargs["watch_stream_factory"] = lambda: FrameStream(classifier=clf)
+        if detector is None and isinstance(field_reader, FieldReader):
+            detector = CleanStartDetector(field_reader, background=True)
         return cls(runtime_factory=factory, field_reader=field_reader,
                    detector=detector, mortal_host=host, **kwargs)
 
@@ -514,6 +541,7 @@ class AutoRoundRuntime:
                                              read_field=False)
             clean = self._detector.update(im, sig.own, sig.grids,
                                           t=t, frame=frame)
+            ocr = getattr(self._detector, "ocr_status", None)
             late = False
             if clean is None:
                 # 非自家庄时干净窗口可能只有发牌结束到庄家第一打之间的
@@ -525,13 +553,13 @@ class AutoRoundRuntime:
                 if switched:
                     return AutoUpdate(active=False, note="牌谱视角切换，本局结束，等待重新识别")
                 return AutoUpdate(active=False,
-                                  note=self._detector.error
+                                  opening_ocr=ocr, note=self._detector.error
                                   or self._late_detector.error)
             update = self._start_runtime(clean, im, grids=sig.grids, t=t, frame=frame,
                                          read_field=read_field)
             return AutoUpdate(started=True, active=True,
                               runtime_update=update, clean=clean,
-                              note="late start" if late else "")
+                              opening_ocr=ocr, note="late start" if late else "")
 
         # 和牌特效会盖住牌河和手牌，必须在更新跟踪器前结束本局。
         win = win_sign(im)
@@ -612,6 +640,8 @@ class AutoRoundRuntime:
 
     def close(self) -> None:
         self.end_round()
+        if isinstance(self._detector, CleanStartDetector):
+            self._detector.close()
         host = self._mortal_host
         if host is not None:
             self._mortal_host = None

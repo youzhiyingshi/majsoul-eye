@@ -12,9 +12,13 @@ from majsoul_eye.vision.river_grid import _components
 def test_frame_pacer():
     pacer = FramePacer()
     for _ in range(2):
-        assert [pacer.period(.08, True) for _ in range(4)] == [.25, .25, .25, .20]
+        assert [pacer.period(.08, True) for _ in range(4)] == [.25, .25, .25, 1 / 6]
         assert pacer.period(.18, True) == .25
-    assert all(pacer.period(.11, True) == .25 for _ in range(6))
+    assert [pacer.period(.11, True) for _ in range(4)][-1] == .20
+    assert pacer.period(.06, True, motion=True) == .16
+    assert pacer.period(.06, True, True, skipped=1) == .25
+    assert pacer.period(.06, True, True, queue_sec=.05) == .25
+    assert pacer.period(.15, True, True) == .25
     assert pacer.period(.03, False) == .25
     assert pacer.period(.03, True) == .25
     assert FramePacer(8).period(.3, False) == .125

@@ -76,6 +76,15 @@ class MeldSnapshot:
         总牌块增量用来区分 3 张的吃碰和 4 张的杠；未知/牌背仍计入总增量，
         但不进入已知牌名计数。
         """
+        # 旧牌块位置稳定时剔除整个旧组，避免旧横牌从未知变为已知后混入新组。
+        if prev.total and self.total == prev.total + 3 and self.seat == prev.seat:
+            def aligned(old, new):
+                x, y, r, b = old.box
+                u, v, w, h = new.box
+                return (min(r-x, b-y) >= 10 and abs(x+r-u-w) <= 16
+                        and abs(y+b-v-h) <= 16)
+            if all(aligned(a, b) for a, b in zip(prev.tiles, self.tiles)):
+                return Counter(t.label for t in self.tiles[prev.total:] if t.known), 3
         return (self.known_counts - prev.known_counts,
                 self.total - prev.total)
 

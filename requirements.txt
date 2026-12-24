@@ -1,4 +1,7 @@
 # Screen capture and video
+dxcam==0.3.0; sys_platform == "win32"
+comtypes>=1.5.1; sys_platform == "win32"
+mss==10.2.0
 numpy>=2.0
 pillow>=11.0
 opencv-python>=4.10

@@ -61,8 +61,15 @@ def resolve_self_call(call: CallCandidate, removals: list[RiverRemoval],
                       used: set[int], *, max_age: float = 3.0) -> Event | None:
     """把暗手收缩与一条牌河移除配对，返回 chi/pon/daiminkan 事件。"""
     lost = call.lost
-    for idx, rem in _removal_candidates(removals, used, t=call.t,
-                                        max_age=max_age):
+    candidates = _removal_candidates(removals, used, t=call.t, max_age=max_age)
+    # 立直动画后牌河可能晚一帧才消失。只放行三张明牌与暗手差额完全一致的唯一移除。
+    if len(lost) == 2 and len(call.meld_added) == 3:
+        late = [(i, r) for i, r in enumerate(removals)
+                if i not in used and r.seat != "self" and .5 < r.t-call.t <= 1.
+                and Counter((*lost, r.pai)) == Counter(call.meld_added)]
+        if len(late) == 1:
+            candidates.extend(late)
+    for idx, rem in candidates:
         pai = rem.pai
         called = _base(pai)
         if len(lost) == 2:
@@ -184,7 +191,11 @@ def _resolve_merged_self_call(call: CallCandidate, rem: RiverRemoval,
         # 吃 2s3s 也可能是吃 3s5s）：必须靠副露区牌名区分，无法区分就放弃。
         best = max(opt[3] for opt in options)
         top = [opt for opt in options if opt[3] == best]
-        if best <= 0 or len(top) != 1:
+        # 两张相同的牌交换下标仍是同一吃法，赤五与普通五则不能合并。
+        outcomes = {(kind, tuple(sorted(lost[i] for i in pair)),
+                     lost[rest] if rest is not None else None)
+                    for kind, pair, rest, _ in top}
+        if best <= 0 or len(outcomes) != 1:
             return None
         options = top
 

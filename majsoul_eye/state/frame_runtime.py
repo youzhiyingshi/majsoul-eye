@@ -97,6 +97,7 @@ class FrameRuntime:
         self._opp_call_retry_sec = max(0.05, float(opp_call_retry_sec))
         self._seen_self_melds = 0
         self._seen_self_calls = 0
+        self._waiting_self_calls = []
         self._opp_kakan_events: list = []
         self._used_removal_idx: set[int] = set()
         self._opp_meld_snapshots: dict[str, MeldSnapshot] = {
@@ -212,7 +213,9 @@ class FrameRuntime:
         # 配不上的仍落到下面的 meld 阻塞问题。
         own_tracker = self.frame_stream.own_tracker
         calls = list(getattr(own_tracker, "call_candidates", []))
-        new_calls = calls[self._seen_self_calls:]
+        waiting_before = self._waiting_self_calls
+        new_calls = waiting_before + calls[self._seen_self_calls:]
+        self._waiting_self_calls = []
         self._seen_self_calls = len(calls)
         rtracker = getattr(self.frame_stream, "river_tracker", None)
         removals = list(getattr(rtracker, "removals", []))
@@ -237,6 +240,14 @@ class FrameRuntime:
             if evs:
                 self_call_events.extend(evs)
                 handled_call_times.add(round(float(c.t), 3))
+            elif len(c.lost) == 2 and len(c.meld_added) == 3 and t < c.t + 1.0:
+                # 先看到亮牌，等牌河移除。其间禁止抢先提交后续弃牌。
+                self._waiting_self_calls.append(c)
+                handled_call_times.add(round(float(c.t), 3))
+            elif c in waiting_before:
+                hints.append(OpponentHint(
+                    kind="meld", seat="self", t=float(c.t), frame=frame, conf=0.8,
+                    evidence="自家副露未能匹配牌河移除"))
 
         # 自家副露候选：能解析为 chi/pon/daiminkan 的不再阻塞。
         candidates = self.frame_stream.own_tracker.meld_candidates
@@ -384,6 +395,8 @@ class FrameRuntime:
         # 读取窗口内时，后续可能补出一条时间戳更早的事件；这段时间退回
         # 稳定窗口，避免已提交前缀被回写导致整局阻塞。
         allow_eager = not self._pending_opp_calls
+        if self._waiting_self_calls:
+            allow_eager = False
         if self._dora_pending_kan_times and t <= self._dora_window_until:
             allow_eager = False
         # 牌河出现尚未配对的「被鸣走」槽位时，补出的吃/碰/杠事件时间戳是
@@ -393,12 +406,9 @@ class FrameRuntime:
         # 识别抖动产生的假移除最多只让 eager 停 5 秒就失效。
         eager_cap = None
         rtracker_now = getattr(self.frame_stream, "river_tracker", None)
-        # 上家立直动画还没消失时，自家可能已经摸牌。等宣言牌确认后
-        # 按顺序一起提交，避免迟来的上家摸打落在已提交事件之前。
+        # 同帧摸牌可能早于牌河确认。为上家推断摸牌（弃牌前 10 ms）保留位置。
         if isinstance(rtracker_now, RiverTracker):
-            onset = rtracker_now.pending_riichi_time(t)
-            if onset is not None:
-                eager_cap = onset - 1e-6
+            eager_cap = rtracker_now.eager_limit(t)
         # 被牌河跟踪器自行否决的假清空：同一槽位 2.5 秒内又以同一张牌补回
         # （遮挡/重排抖动）。它们已经被 suppressed_readds 记录，不应再当作
         # “可能被鸣走”而扣住后续事件。
@@ -522,8 +532,16 @@ class FrameRuntime:
 
     def _read_meld_snapshot(self, im: Image.Image, seat: str, curves):
         box = self._hand_boxes_for(seat, curves)
-        return self._meld_snapshot_reader(
+        snap = self._meld_snapshot_reader(
             im, seat, hand_boxes=[box] if box is not None else None)
+        # 理牌前的手牌框可能盖住新副露。仅在少切且裸读三张均明确时重试。
+        prev = self._opp_meld_snapshots[seat]
+        if box is not None and 0 < snap.total - prev.total < 3:
+            full = self._meld_snapshot_reader(im, seat, hand_boxes=None)
+            added, delta = full.added_since(prev)
+            if delta == 3 and sum(added.values()) == 3:
+                return full
+        return snap
 
     def _call_before_discard(self, im, seat, discard, curves, removals):
         candidates = [(i, rem) for i, rem in enumerate(removals)

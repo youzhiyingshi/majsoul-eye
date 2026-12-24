@@ -14,19 +14,19 @@ from scripts.run_advisor import FramePacer
 
 def test_draw():
     hand = ["1m", "2m", "3m", "4p", "5p", "6p", "7s", "8s", "9s", "E", "E", "F", "F"]
-    for fast, score, frame, expect in [(True, .96, 2, True), (True, .8, 2, False),
+    for fast, score, frame, expect in [(True, .86, 2, True), (True, .96, 2, True), (True, .8, 2, False),
                                         (True, .96, 3, False), (False, .96, 2, False)]:
         tracker = OwnHandTracker(fast_draw=fast)
         tracker.prime(make_observation(hand))
         draw = make_observation(hand, "7p", score=score)
         assert not tracker.update(draw, t=1., frame=1)
-        assert tracker.draw_pending == (fast and score >= .9)
-        events = tracker.update(draw, t=1.18, frame=frame)
+        assert tracker.draw_pending == (fast and score >= .85)
+        events = tracker.update(draw, t=1.14, frame=frame)
         assert bool(events) == expect
         if not events:
             events = tracker.update(draw, t=1.30, frame=frame+1)
         assert [(e.kind, e.pai, e.t) for e in events] == [("tsumo", "7p", 1.)]
-    assert FramePacer().period(.12, True, True) == .18
+    assert FramePacer().period(.12, True, True) == .14
     assert FramePacer(4).period(.12, True, True) == .25
     assert FramePacer().period(.2, True, True) == .25
 

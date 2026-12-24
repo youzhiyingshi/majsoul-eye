@@ -77,13 +77,14 @@ class RiverTracker:
 
     def __init__(self, min_stable_frames: int = 2,
                  min_stable_sec: float = 0.15,
-                 seats: Sequence[str] = SEATS):
+                 seats: Sequence[str] = SEATS, *, fast_draw: bool = False):
         if min_stable_frames < 1:
             raise ValueError("min_stable_frames 必须 >= 1")
         if min_stable_sec < 0:
             raise ValueError("min_stable_sec 必须 >= 0")
         self.min_stable_frames = int(min_stable_frames)
         self.min_stable_sec = float(min_stable_sec)
+        self.fast_draw = fast_draw
         self.seats = tuple(seats)
         self._committed: dict[str, _Snapshot | None] = {s: None for s in self.seats}
         self._pending: dict[str, _Snapshot | None] = {s: None for s in self.seats}
@@ -160,6 +161,38 @@ class RiverTracker:
                 times.append(pending.t)
         return min(times, default=None)
 
+    def pending_discard_time(self, now: float) -> float | None:
+        """尚未稳定的新弃牌也会补出上一家的摸牌，不能提前提交下一家。"""
+        onset = self.pending_riichi_time(now)
+        for seat, pending in self._pending.items():
+            old = self._committed[seat]
+            if seat == "self" or pending is None or old is None:
+                continue
+            order = max(old.values, default=-1) + 1
+            if order in pending.values and now - pending.t <= _RIICHI_ANIMATION_SEC:
+                obscured = self._obscured_append.get(seat)
+                stamp = (obscured[1] if obscured and obscured[0] == order
+                         and now - obscured[1] <= 3 else pending.t)
+                onset = stamp if onset is None else min(onset, stamp)
+        return onset
+
+    def recheck_slots(self) -> dict[str, int]:
+        """只重读未确认的弱末牌，不让相同区域缓存代替下一帧。"""
+        slots = {}
+        for seat, pending in self._pending.items():
+            old = self._committed[seat]
+            if seat == "self" or pending is None or old is None:
+                continue
+            idx = max(old.values, default=-1) + 1
+            tail = pending.values.get(idx)
+            if tail is not None and not tail.sideways and tail.score < .55:
+                slots[seat] = idx
+        return slots
+
+    def eager_limit(self, now: float) -> float | None:
+        onset = self.pending_discard_time(now)
+        return None if onset is None else onset - .011
+
     def update(self, slots_by_seat: Mapping[str, Sequence[Any]], *,
                t: float = 0.0, frame: int = -1) -> list[Event]:
         events: list[Event] = []
@@ -195,7 +228,10 @@ class RiverTracker:
             self._weak_tail.pop(seat, None)
             return snap
         prev = snap.values.get(tail - 1)
-        same_frame = (prev is not None and prev.score >= 0.55
+        pending = self._pending[seat]
+        repeated = (pending is not None and pending.key == snap.key[:-1]
+                    and self._pending_count[seat] >= 2)
+        same_frame = (prev is not None and (prev.score >= 0.55 or repeated)
                       and tail - 1 == max(old.values, default=-1) + 1)
         just_played = (last is not None and last[:2] == (seat, tail - 1)
                        and 0 <= snap.t - last[2] <= 2.5)
@@ -330,6 +366,15 @@ class RiverTracker:
                                  and visible is not None and visible.sideways
                                  and visible.score >= 0.55))):
                     return []
+        # 二筒、四筒在高亮期间会交替出现。更换候选时重新计帧，但保留首次
+        # 看到该槽位的时刻，避免上家的弃牌被排到自家摸牌之后。
+        if (seat != "self" and pending is not None and committed is not None
+                and snap.key and pending.key and snap.key[:-1] == committed.key
+                and pending.key[:-1] == committed.key and snap.key[-1][0] == pending.key[-1][0]
+                and {snap.key[-1][1], pending.key[-1][1]} == {"2p", "4p"}
+                and pending.values[pending.key[-1][0]].score < .55
+                and snap.t - pending.t <= 1.2):
+            self._obscured_append.setdefault(seat, (snap.key[-1][0], pending.t, pending.frame))
         if pending is not None and snap.key == pending.key:
             self._pending_count[seat] += 1
         elif (committed is not None and pending is not None
@@ -346,6 +391,16 @@ class RiverTracker:
         # 一次鸣牌只能取走一张。出牌动画有时连续两帧挡住大半行，
         # 若立即按清空更新基线，画面恢复时新弃牌会和旧牌一起被吞掉。
         required_sec = self.min_stable_sec
+        # 只加速连续两帧完全一致的上家普通末牌。立直、遮挡、低分仍走原路径。
+        if (self.fast_draw and seat == "left" and committed is not None
+                and pending is not None and pending.key == snap.key and snap.key
+                and snap.key[:-1] == committed.key and pending.frame + 1 == snap.frame
+                and required_sec == 0.15):
+            idx = snap.key[-1][0]
+            if (idx == max(committed.values, default=-1) + 1
+                    and all(not v.sideways and v.score >= .85
+                            for v in (pending.values[idx], snap.values[idx]))):
+                required_sec = .12
         if (committed is not None
                 and len(committed.values.keys() - snap.values.keys()) >= 2
                 and (snap.values.keys() <= committed.values.keys()
@@ -353,8 +408,20 @@ class RiverTracker:
             # 立直/吃碰立绘也会在远处“增加”孤立牌块。不能因为这些
             # 假槽，就把连续两帧被遮挡的牌河当作新的稳定基线。
             required_sec = max(required_sec, 0.8)
+        required_frames = self.min_stable_frames
+        if committed is not None and seat != "self" and snap.key:
+            idx = max(committed.values, default=-1) + 1
+            tail = snap.values.get(idx)
+            if tail is not None and not tail.sideways and tail.score < .55:
+                required_sec = max(required_sec, .25)
+                if tail.score < .35:
+                    required_frames = max(required_frames, 3)
+                    required_sec = max(required_sec, .35)
+                    prior = snap.values.get(idx-1)
+                    if prior and prior.score < .35 and tail.label in ("2p", "4p"):
+                        required_sec = max(required_sec, .7)
         stable_enough = (
-            self._pending_count[seat] >= self.min_stable_frames
+            self._pending_count[seat] >= required_frames
             and since is not None
             and snap.t - since >= required_sec - 1e-9
         )

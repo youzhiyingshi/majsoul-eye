@@ -159,23 +159,29 @@ def _open_check_splash(title: str):
 
 
 class FramePacer:
-    """局内有余量才提帧。耗时包含截图、推理和诊断缓存。"""
+    """按识别耗时调整采样，积压或覆盖时立即降档。"""
     def __init__(self, fps: float | None = None):
         self.fixed = None if fps is None else 1.0 / max(0.5, float(fps))
         self.recent = deque(maxlen=4)
 
-    def period(self, spent: float, active: bool, draw_pending: bool = False) -> float:
+    def period(self, spent: float, active: bool, draw_pending: bool = False,
+               *, queue_sec: float = 0., skipped: int = 0, motion: bool = False) -> float:
         if self.fixed is not None:
             return self.fixed
-        if not active or spent >= 0.180:
+        if not active or skipped or queue_sec >= .04 or spent >= .18:
             self.recent.clear()
-            return 0.25
+            return .25
         self.recent.append(spent)
-        if draw_pending:
-            return 0.18
-        if len(self.recent) == 4 and sum(self.recent) <= 0.400:
-            return 0.20
-        return 0.25
+        if draw_pending and spent <= .12:
+            return .14
+        if motion and spent <= .10:
+            return .16
+        if len(self.recent) < 4:
+            return .25
+        avg = sum(self.recent) / len(self.recent)
+        if avg <= .10:
+            return 1 / 6
+        return .20 if avg <= .135 else .25
 
 
 class AdvisorWorker(threading.Thread):
@@ -224,7 +230,7 @@ class AdvisorWorker(threading.Thread):
     def run(self) -> None:
         import cv2
         import torch
-        from PIL import ImageGrab
+        from majsoul_eye.capture.latest import LatestCapture
         from majsoul_eye.state.auto_round import AutoRoundRuntime
         from majsoul_eye.vision.field_reader import FieldReader
 
@@ -258,20 +264,25 @@ class AdvisorWorker(threading.Thread):
         self._emit(presenter.state())
         idx = 0
         last_console = ""
+        source = LatestCapture(self.stop_event, winfind.find_majsoul, EXPECTED_SIZE,
+                               self.pacer.fixed or .25)
+        source.start()
         try:
             while not self.stop_event.is_set():
-                tick = time.perf_counter()
-                win = winfind.find_majsoul()
-                if win is None:
+                packet, skipped = source.take()
+                if packet is None:
+                    break
+                tick, capture_start, captured, size, img, backend, error = packet
+                if error:
+                    self._emit(HudState("雀魂眼 · 截图失败", "正在重试", error, tone="warning"))
+                    continue
+                if size is None:
                     self._emit(HudState(
                         "雀魂眼 · 等待窗口", "没有找到雀魂窗口",
                         "请把雀魂窗口切到前台并保持可见", tone="warning"))
                     self._log_status("未找到雀魂窗口，等待打开并切到前台",
                                      "warning", tick - t0)
-                    self.stop_event.wait(0.5)
                     continue
-                size = (int(win.bbox[2] - win.bbox[0]),
-                        int(win.bbox[3] - win.bbox[1]))
                 if size != EXPECTED_SIZE:
                     self._emit(HudState(
                         "雀魂眼 · 窗口尺寸", f"检测到 {size[0]}×{size[1]}",
@@ -280,15 +291,14 @@ class AdvisorWorker(threading.Thread):
                     self._log_status(
                         f"窗口尺寸 {size[0]}×{size[1]}，需要 1920×1080，暂不采集",
                         "warning", tick - t0)
-                    self.stop_event.wait(1.0)
                     continue
-                capture_start = time.perf_counter()
-                img = ImageGrab.grab(bbox=win.bbox, all_screens=True)
-                if img.mode != "RGB":
-                    img = img.convert("RGB")
-                now = time.perf_counter() - t0
+                now = captured - t0
+                taken = time.perf_counter()
                 if self.performance:
                     self.performance.begin(idx, now, t0, tick, capture_start)
+                    self.performance.current.update(
+                        backend=backend, skipped=skipped,
+                        queue_ms=round(1000 * (taken-captured), 2))
                 try:
                     proc_t0 = time.perf_counter()
                     upd = manager.process(img, t=now, frame=idx)
@@ -344,13 +354,17 @@ class AdvisorWorker(threading.Thread):
                         last_console = text
                         self._emit(state, now)
                 idx += 1
-                spent = time.perf_counter() - tick
+                spent = time.perf_counter() - taken
                 signals = getattr(upd.runtime_update, "signals", None)
                 period = self.pacer.period(spent, upd.active and not upd.started,
-                                           getattr(signals, "draw_pending", False))
-                if spent < period:
-                    self.stop_event.wait(period - spent)
+                                           getattr(signals, "draw_pending", False),
+                                           skipped=skipped, queue_sec=taken-captured,
+                                           motion=getattr(signals, "motion_pending", False))
+                source.pace(period)
         finally:
+            self.stop_event.set()
+            source.pace(.25)
+            source.join(timeout=2)
             manager.close()
             if self.report_path:
                 try:
@@ -414,7 +428,7 @@ def main(argv: list[str] | None = None, *, diagnostic_dir=None,
     # 必须在创建 Tk 窗口之前设置，否则高 DPI 下窗口坐标与截图坐标可能错位。
     winfind.enable_dpi_awareness()
     ap = argparse.ArgumentParser(description="本地 Mortal 实时建议 HUD")
-    ap.add_argument("--fps", type=float, help="固定目标帧率，默认按耗时自动调整到 4 或 5 FPS")
+    ap.add_argument("--fps", type=float, help="固定目标帧率，默认按耗时自动调整到 4–6 FPS")
     ap.add_argument("--player", type=int, default=0, choices=range(4))
     ap.add_argument("--x", type=int, default=40)
     ap.add_argument("--y", type=int, default=40)

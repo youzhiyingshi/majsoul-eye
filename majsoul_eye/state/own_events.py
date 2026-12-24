@@ -307,12 +307,16 @@ class OwnHandTracker:
         return [tsumo, dahai]
 
     @property
+    def waiting_for_draw(self) -> bool:
+        return self._pending is not None and self._pending.obs.drawn is not None
+
+    @property
     def draw_pending(self) -> bool:
         before, pending = self._committed, self._pending
         return bool(self.fast_draw and before and pending
                     and not self._post_call_pending and self._inferred_draw is None
                     and before.obs.drawn is None and pending.obs.drawn is not None
-                    and pending.obs.drawn.score >= 0.90
+                    and pending.obs.drawn.score >= 0.85
                     and before.key[0] == pending.key[0]
                     and before.key[2] == pending.key[2])
 
@@ -323,9 +327,9 @@ class OwnHandTracker:
             return self.min_stable_sec
         prev, cur = committed.obs, snap.obs
         # 仅实时链路中两帧相同的独立摸牌可提前确认；打牌、副露仍按原时限。
-        if (self.draw_pending and cur.drawn is not None and cur.drawn.score >= 0.90
+        if (self.draw_pending and cur.drawn is not None and cur.drawn.score >= 0.85
                 and self._pending_count >= 2 and self._pending.frame + 1 == snap.frame):
-            return min(0.15, self.min_stable_sec)
+            return min(0.12, self.min_stable_sec)
         if prev.drawn is None or cur.drawn is not None:
             if (prev.drawn is not None and cur.drawn is not None
                     and prev.drawn.label == cur.drawn.label

@@ -88,7 +88,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup_mortal.ps1
 2. 等待自检完成，将雀魂切回前台，确保牌桌没有遮挡。悬浮窗和日志窗口可移到不挡牌的位置。
 3. 从新一局发牌开始观察。日志会显示摸打、吃碰杠、立直和暂停原因。悬浮窗列出候选动作及权重，立直建议包含弃牌，吃碰建议包含使用的牌。放弃副露显示为“跳过”。
 
-默认目标为每秒 4 至 5 帧，程序会根据处理耗时调整。需要固定为每秒 4 帧时，可用以下命令代替双击启动。
+截图在独立线程运行，主屏优先使用 DXcam，跨屏、副屏或 DXcam 未返回新画面时尝试 MSS，最后回退到 Pillow。升级后请重新安装 requirements.txt 中的依赖。默认目标为每秒 4 至 6 帧，发现高置信度摸牌时会临时加快下一次截图。需要固定为每秒 4 帧时，可用以下命令代替双击启动。
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\run_advisor.py --self-check --fps 4
@@ -108,6 +108,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup_mortal.ps1
 
 要自动记录异常，双击 `majsoul-diag/run_diag.bat` 启动诊断版，避免与普通版同时运行。最小化诊断控制台并保持雀魂在前台。诊断记录保存在 `majsoul-diag/out_*/`。
 
+开局识别按四人场总计 100000 点校验，包含供托。只有一家分数未读全时，程序会结合其他三家分数、供托和缺失位置的数字画面复核。零分需要可见的零字轮廓。若出现 `visible_tile_overflow`，表示程序在提交前发现同种牌超过四张（含赤牌），本局会暂停并在诊断版保存现场。
+
 **分享诊断文件前请检查截图和日志。** 其中可能包含昵称、对局信息或其他窗口内容。请只提供必要片段并先打码。
 
 ### 排查提示延迟和换局问题
@@ -120,6 +122,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup_mortal.ps1
 |---|---|
 | `performance_summary.json` | 各项耗时的均值、中位数、P95 和最大值，以及记录丢失数 |
 | `performance.jsonl` | 逐帧记录、事件等待原因、每次 Mortal 通信耗时和界面更新时间 |
+| `failure_*/failure.json` | 会话异常暂停时自动保存一次，包含原因、待确认弃牌和近期记录。同目录有可用截图和 `summary.txt` |
 | `manual_*/failure.json` | 手动保存的画面及其对应的性能数据，保存在每条记录的 `performance` 字段 |
 
 只排查速度时可以先分享前两个文件，无需发送截图。具体计时口径见[性能监控说明](docs/HUD.md#诊断版性能监控)。

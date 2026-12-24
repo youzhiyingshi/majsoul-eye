@@ -15,12 +15,13 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageChops
 
 from ..paths import ASSETS_TILES
 from . import layout, tiles
@@ -259,6 +260,39 @@ def has_four_dots(crop: Image.Image) -> bool:
     return False
 
 
+def _four_instead_of_five(crop: Image.Image) -> bool:
+    """四筒只有四个角环。普通五筒中央有红色筒纹，赤五不进入此分支。"""
+    if not has_four_dots(crop):
+        return False
+    w, h = crop.size
+    center = crop.crop((w//4, h//4, 3*w//4, 3*h//4))
+    red, green, blue = np.asarray(center, dtype=np.int16).transpose(2, 0, 1)
+    return np.count_nonzero((red-green > 35) & (red-blue > 35)) < 5
+
+
+def _upright_nine(crop: Image.Image) -> bool:
+    """对家竖放九筒有一列红筒纹，两侧各一列黑筒纹。横牌的红纹是横排。"""
+    rgb = np.asarray(crop, dtype=np.int16)
+    r, g, b = rgb.transpose(2, 0, 1)
+    red = (r-g > 40) & (r-b > 35)
+    h, w = red.shape
+    ys, xs = np.where(red)
+    if len(xs) < .035*w*h:
+        return False
+    x0, x1 = np.percentile(xs, [3, 97]).astype(int)
+    y0, y1 = np.percentile(ys, [3, 97]).astype(int)
+    if not (.35*w < (x0+x1)/2 < .7*w and .10*w < x1-x0 < .29*w
+            and .36*h < y1-y0 < .68*h):
+        return False
+    dark = (r < 145) & (g < 145) & (b < 145)
+    for band in np.array_split(np.arange(y0, y1+1), 3):
+        if (red[band, x0:x1+1].mean() < .28
+                or dark[band, :x0-3].mean() < .16
+                or dark[band, x1+4:].mean() < .16):
+            return False
+    return True
+
+
 def _two_wide_dot_rows(crop: Image.Image, threshold: int = 125) -> bool:
     """四筒上下两排各有两个并排的圆点。"""
     ink = np.asarray(crop.convert("L")) < threshold
@@ -352,6 +386,10 @@ def sideways_crop(canvas: Image.Image, seat: str, col: int, row: int):
                       min(ww, x1 + pad), min(wh, y1 + pad)))
 
 
+# Pillow 透视变换释放 GIL。最多两个线程，只并行变化的牌河，CNN 仍串行。
+_RECTIFIER = ThreadPoolExecutor(max_workers=2, thread_name_prefix="river")
+
+
 def read_river_slots(
     img: Image.Image,
     seat: str,
@@ -359,6 +397,8 @@ def read_river_slots(
     topk: int = 3,
     classifier=None,
     previous: list[RiverSlot] | None = None,
+    *, canvas: Image.Image | None = None, previous_canvas: Image.Image | None = None,
+    recheck: int | None = None,
 ) -> tuple[Image.Image, list[RiverSlot]]:
     """返回 (拍平画布, 按弃牌顺序排列的 24 个槽位)。
 
@@ -367,7 +407,11 @@ def read_river_slots(
     """
     if templates is None and classifier is None:
         templates = tiles.load_templates(ASSETS_TILES)
-    canvas = rectify_river(img, seat)
+    if canvas is None:
+        canvas = rectify_river(img, seat)
+    diff_mask = None
+    if previous_canvas is not None and previous is not None:
+        diff_mask = np.asarray(ImageChops.difference(canvas, previous_canvas))
     order = discard_order(seat)
     slots: list[RiverSlot] = []
 
@@ -381,6 +425,12 @@ def read_river_slots(
     prepared, missing = [], []
     for idx, (col, row) in enumerate(order):
         box = slot_box(seat, col, row)
+        # 逐像素相同的槽位（包括空槽）跳过裁切、掩码和旋转；有变化仍走完整检查。
+        if idx != recheck and diff_mask is not None and idx < len(previous):
+            x, y, right, bottom = box
+            if cv2.norm(diff_mask[y:bottom, x:right], cv2.NORM_INF) == 0:
+                prepared.append(None)
+                continue
         crop = canvas.crop(box)
         occ = slot_occupancy(crop)
         if occ < OCCUPANCY_MIN:
@@ -394,7 +444,7 @@ def read_river_slots(
         ranked: list[tuple[str, float]] = []
         sideways = False
         reused = False
-        if occ >= OCCUPANCY_MIN and previous is not None and idx < len(previous):
+        if idx != recheck and occ >= OCCUPANCY_MIN and previous is not None and idx < len(previous):
             prev = previous[idx]
             ref_image = prev.upright_image if prev.upright_image is not None else (
                 None if prev.sideways else prev.image)
@@ -417,6 +467,9 @@ def read_river_slots(
     else:
         results = map(classify_one, missing)
     for idx, (col, row) in enumerate(order):
+        if prepared[idx] is None:
+            slots.append(previous[idx])
+            continue
         box, upright_base, occ, ranked, sideways, reused = prepared[idx]
         upright = upright_base
         if occ >= OCCUPANCY_MIN and not reused:
@@ -439,12 +492,31 @@ def read_river_slots(
                     and ranked and ranked[0][1] < LOW_CONF and _glowing_tile_edge(upright)):
                 slots.append(RiverSlot(seat, idx, row, col, box, upright, 0.0, []))
                 continue
-            if (ranked and ranked[0][0] in ("2p", "F") and ranked[0][1] < 0.85
-                    and has_four_dots(upright)):
+            # 下家立直横牌拉宽本行。原格可能同时切到前一张的右半部分。
+            # 仅在两次向右偏移识别一致、且新牌名也在原候选中时采用。
+            if (seat == "right" and ranked and ranked[0][1] < LOW_CONF
+                    and any(s.row == row and s.sideways for s in slots)):
+                x0, y0, x1, y1 = box
+                offsets = (round(upright.width*.21), round(upright.width*.30))
+                if x1 + offsets[1] <= canvas.width:
+                    crops = [canvas.crop((x0+dx, y0, x1+dx, y1)) for dx in offsets]
+                    first, second = (classifier.classify_many(crops)
+                                     if isinstance(classifier, TileClassifier)
+                                     else map(classify_one, crops))
+                    if (first and second and first[0][0] == second[0][0]
+                            and min(first[0][1], second[0][1]) >= .70
+                            and first[0][0] in {lab for lab, _ in ranked[:3]}):
+                        ranked, upright = max(zip((first, second), crops),
+                                              key=lambda pair: pair[0][0][1])
+            if (ranked and ((ranked[0][0] in ("2p", "F") and ranked[0][1] < 0.85
+                             and has_four_dots(upright))
+                            or (ranked[0][0] == "5p" and ranked[0][1] < LOW_CONF
+                                and _four_instead_of_five(upright)))):
                 ranked = [("4p", float(ranked[0][1]))] + [
                     item for item in ranked[1:] if item[0] != "4p"]
             elif (ranked and ranked[0][0] == "2p" and ranked[0][1] < LOW_CONF
-                    and _two_wide_dot_rows(upright)):
+                    and (_two_wide_dot_rows(upright)
+                         or (idx == recheck and _two_wide_dot_rows(upright, 150)))):
                 # 透视使同排两个筒连在一起。提高对比度后二次分类也
                 # 支持四筒时才换牌名，保留这次分类的实际置信度。
                 retry = classify_one(upright.point(lambda v: (v - 125) * 5 + 125))
@@ -467,7 +539,11 @@ def read_river_slots(
             check_rotation = not ranked or ranked[0][1] < SIDEWAYS_CHECK_BELOW
             # 白板无方向纹理，横放时按竖牌分类也有接近 1 的置信度。
             blank = bool(ranked and ranked[0][0] == "P")
-            if check_rotation or four_dots or blank:
+            nine = (seat == "top" and ranked and ranked[0][0] in ("6p", "9p")
+                    and _upright_nine(upright))
+            if nine:
+                ranked = [("9p", ranked[0][1])] + [v for v in ranked[1:] if v[0] != "9p"]
+            elif check_rotation or four_dots or blank:
                 side = sideways_crop(canvas, seat, col, row)
                 if (side is not None and blank and not check_rotation
                         and side.width >= 1.35 * side.height
@@ -511,6 +587,7 @@ def read_river_grid(
     classifier=None,
     previous: dict[str, list[RiverSlot]] | None = None,
     cache: dict | None = None,
+    recheck: dict[str, int] | None = None,
 ) -> dict[str, list[RiverSlot]]:
     """读四家牌河，返回每家按出牌顺序排列的槽位。
 
@@ -519,23 +596,34 @@ def read_river_grid(
     重新分类。
     """
     prev = previous or {}
+    recheck = recheck or {}
     out: dict[str, list[RiverSlot]] = {}
+    changed = {}
     for seat in SEATS:
-        signature = None
-        if cache is not None:
-            signature = _river_signature(img, seat)
-            cached = cache.get(seat)
-            if (previous is not None and prev.get(seat) is not None
-                    and cached is not None
-                    and signature.shape == cached[0].shape
-                    and float(np.abs(signature - cached[0]).mean())
-                    <= _SIG_MAX_MAD):
-                out[seat] = cached[1]
+        signature = _river_signature(img, seat) if cache is not None else None
+        cached = cache.get(seat) if cache is not None else None
+        if cached is not None and prev.get(seat) is cached[1] and len(cached) == 4:
+            old_sig, slots, old_canvas, age = cached
+            if (seat not in recheck and age < 60 and signature.shape == old_sig.shape
+                    and float(np.abs(signature - old_sig).mean()) <= _SIG_MAX_MAD):
+                cache[seat] = (old_sig, slots, old_canvas, age + 1)
+                out[seat] = slots
                 continue
-        _canvas, slots = read_river_slots(
-            img, seat, templates, topk, classifier,
-            previous=prev.get(seat))
+            if age >= 60:
+                old_canvas = None
+        else:
+            old_canvas = None
+        changed[seat] = signature, old_canvas
+
+    parallel = cache is not None and len(changed) > 1
+    jobs = {seat: _RECTIFIER.submit(rectify_river, img, seat)
+            for seat in changed} if parallel else {}
+    for seat, (signature, old_canvas) in changed.items():
+        canvas, slots = read_river_slots(
+            img, seat, templates, topk, classifier, previous=prev.get(seat),
+            canvas=jobs[seat].result() if parallel else None,
+            previous_canvas=old_canvas, recheck=recheck.get(seat))
         out[seat] = slots
-        if cache is not None and signature is not None:
-            cache[seat] = (signature, slots)
-    return out
+        if cache is not None:
+            cache[seat] = (signature, slots, canvas, 0)
+    return {seat: out[seat] for seat in SEATS}

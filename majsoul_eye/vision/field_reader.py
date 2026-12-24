@@ -20,6 +20,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
+import cv2
 import numpy as np
 from PIL import Image
 
@@ -72,6 +73,27 @@ _CENTER_FAST_CROPS = {
     "right": ((1026, 387, 1062, 461), -90, (0.545, 0.394)),
     "self": ((914, 468, 1006, 502), 0, (0.500, 0.448)),
 }
+
+
+def _single_zero(im: Image.Image, seat: str) -> bool:
+    """分数框中只允许一个居中的金色空心数字，排除空白、标点和多位数。"""
+    box, angle, _ = _CENTER_FAST_CROPS[seat]
+    crop = im.crop(box).rotate(angle, expand=True)
+    r, g, b = np.asarray(crop, dtype=np.int16).transpose(2, 0, 1)
+    mask = ((r > 145) & (r-b > 55) & (g-b > 25)).astype(np.uint8)
+    contours, tree = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    outer = [i for i, c in enumerate(contours)
+             if tree[0, i, 3] < 0 and cv2.boundingRect(c)[3] >= 7]
+    if len(outer) != 1:
+        return False
+    i = outer[0]
+    x, y, w, h = cv2.boundingRect(contours[i])
+    hole = int(tree[0, i, 2])
+    if hole < 0 or tree[0, hole, 0] >= 0:
+        return False
+    return (7 <= w <= 19 and 13 <= h <= 29
+            and abs(x+w/2-crop.width/2) <= 6 and abs(y+h/2-crop.height/2) <= 7
+            and cv2.contourArea(contours[hole]) >= .23*w*h)
 
 
 class FieldReadError(ValueError):
@@ -183,6 +205,7 @@ class FieldReader:
         self._ocr = None
         self._digit_ocr = None
         self._clf = classifier_obj
+        self._crop_cache = {}
         # 后台开局检测会和主采集线程串行共享这个 reader，用一个锁保证
         # RapidOCR / 分类器不会被两个线程同时调用。
         self._lock = threading.Lock()
@@ -280,12 +303,24 @@ class FieldReader:
                 best_text, best_score = text, score
         return best_text, best_score
 
+    def _cached_crop(self, im, box, rotation=0, *, digit=False):
+        # 每个位置只保存最后一次可信读数。像素变化（包括换局）即失效。
+        key = box, rotation, digit
+        pixels = im.crop(box).tobytes()
+        saved = self._crop_cache.get(key)
+        if saved is not None and saved[0] == pixels:
+            return saved[1]
+        value = self._read_digit(im, box) if digit else self._rec_crop(im, box, rotation)
+        if value[0] not in (None, "") and value[1] >= .60:
+            self._crop_cache[key] = pixels, value
+        return value
+
     def _center_items_fast(self, im: Image.Image, raw_texts, items) -> None:
         for name, (box, rotation, center) in _CENTER_FAST_CROPS.items():
-            text, score = self._rec_crop(im, box, rotation)
+            text, score = self._cached_crop(im, box, rotation)
             if name == "round" and not _ROUND_RE.search(text):
                 # 场风旁的 2 有时被读作“之”，用更紧的局名区域独立复核。
-                alternate, confidence = self._rec_crop(im, (923, 392, 1000, 425))
+                alternate, confidence = self._cached_crop(im, (923, 392, 1000, 425))
                 if _ROUND_RE.fullmatch(alternate) and confidence >= 0.5:
                     text, score = alternate, confidence
             if not text:
@@ -389,8 +424,8 @@ class FieldReader:
             out.issues.append(f"亲家位置未确认：{ratios}")
 
         # 2) 左上角本场/供托
-        out.kyotaku, out.conf["kyotaku"] = self._read_digit(im, _KYOTAKU_CROP)
-        out.honba, out.conf["honba"] = self._read_digit(im, _HONBA_CROP)
+        out.kyotaku, out.conf["kyotaku"] = self._cached_crop(im, _KYOTAKU_CROP, digit=True)
+        out.honba, out.conf["honba"] = self._cached_crop(im, _HONBA_CROP, digit=True)
         if out.kyotaku is None:
             out.issues.append("供托计数未识别")
         if out.honba is None:
@@ -403,6 +438,30 @@ class FieldReader:
         items: list[dict] = []
         self._center_items_fast(im, center.raw_texts, items)
         self._parse_center(center, items)
+        if center.scores is None and out.kyotaku is not None:
+            known = {seat: int(v["text"].strip()) for seat, xy in _SCORE_CENTERS.items()
+                     for v in items if (v["cx"], v["cy"]) == xy
+                     and _INT_RE.fullmatch(v["text"].strip()) and v["score"] >= .60}
+            missing = _SCORE_CENTERS.keys() - known.keys()
+            if len(missing) == 1 and all(n % 100 == 0 for n in known.values()):
+                seat = next(iter(missing))
+                expected = 100000 - out.kyotaku * 1000 - sum(known.values())
+                box, angle, _ = _CENTER_FAST_CROPS[seat]
+                if expected == 0:
+                    verified = _single_zero(im, seat)
+                elif 0 < expected <= 100000:
+                    # 用不同裁剪重新核对缺项，不能只凭总分填入。
+                    x, y, u, v = box
+                    text, confidence = self._cached_crop(im, (x-3, y-3, u+3, v+3), angle)
+                    verified = text.strip() == str(expected) and confidence >= .60
+                else:
+                    verified = False
+                if verified:
+                    known[seat] = expected
+                    center.scores = tuple(known[k] for k in ("self", "right", "top", "left"))
+                    center.conf["scores"] = .60
+                    center.issues = [i for i in center.issues if not i.startswith("四家分数")]
+                    center.conf["score_recovered_" + seat] = .60
         balanced = (
             center.scores is not None and out.kyotaku is not None
             and sum(center.scores) + 1000 * int(out.kyotaku) == 100000)
@@ -425,6 +484,10 @@ class FieldReader:
                 and out.scores == (25000,) * 4 and out.conf["kyotaku"] < 0.3):
             out.kyotaku = 0
             out.issues = [issue for issue in out.issues if issue != "供托计数未识别"]
+        if (out.scores is not None and out.kyotaku is not None
+                and sum(out.scores) + 1000*out.kyotaku != 100000):
+            out.scores = None
+            out.issues.append("四家分数与供托总和不符")
         out.remaining = center.remaining
         out.conf.update(center.conf)
         out.raw_texts.extend(center.raw_texts)

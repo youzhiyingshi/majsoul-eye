@@ -17,7 +17,8 @@ def test_delayed_draw():
         draw = NS(kind="tsumo", actor=0, t=1.)
         session = NS(advice_event=None, committed_events=[], advice=None)
         update = NS(active=True, started=False, blocked=False, note="",
-                    runtime_update=NS(session=session))
+                    runtime_update=NS(session=session, signals=NS(
+                        draw_status="fast_confirm", hand_cache_hit=True, pending_river_t=1.)))
         try:
             p.begin(2, 1.25, 100., 101.23, 101.24)
             p.timed("submit_ms", lambda self, events: None)(session, [draw])
@@ -44,6 +45,8 @@ def test_delayed_draw():
             assert r["display"]["hud_ms"] == 40
             assert r["display"]["advice_ms"] == 5000
             assert r["capture_ms"] == 10
+            assert r["draw_wait_frames"] == {"fast_confirm": 2, "hand_cache_hit": 2,
+                                             "river_pending": 2}
             assert "pending_events" not in r
             p.begin(4, 6.1, 100., 106.08, 106.09)
             now = 106.11

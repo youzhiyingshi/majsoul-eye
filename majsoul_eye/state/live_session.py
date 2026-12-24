@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from typing import Any, Iterable
 
@@ -103,6 +104,40 @@ class SessionUpdate:
     advice_event: Event | None = None
 
 
+def visible_tile_issue(header, events, player_id=0):
+    """按首次可见时刻计数。打过再被鸣的牌、自己的副露和加杠原刻不重复计。"""
+    seen = Counter()
+    def check(tiles, ev=None):
+        for tile in tiles:
+            if not tile or tile == "?":
+                continue
+            base = tile.removesuffix("r")
+            seen[base] += 1
+            if seen[base] > 4:
+                return FusionIssue("visible_tile_overflow",
+                                   f"可见牌中出现第 5 张 {base}（含赤牌），请核对牌河、副露和宝牌",
+                                   t=ev.t if ev else 0., actor=ev.actor if ev else None)
+
+    issue = check((*header.tehais[player_id], header.dora_marker))
+    if issue:
+        return issue
+    for ev in events:
+        if ev.kind == "dora":
+            tiles = (ev.dora_marker,)
+        elif ev.actor == player_id:
+            tiles = (ev.pai,) if ev.kind == "tsumo" else ()
+        elif ev.kind in ("dahai", "kakan"):
+            tiles = (ev.pai,)
+        elif ev.kind in ("chi", "pon", "daiminkan", "ankan"):
+            tiles = ev.consumed or ()
+        else:
+            continue
+        issue = check(tiles, ev)
+        if issue:
+            return issue
+    return None
+
+
 class LiveSession:
     def __init__(self, header: RoundHeader, *,
                  player_id: int = 0,
@@ -127,6 +162,9 @@ class LiveSession:
         self._fuser = StreamingFuser(
             tolerance=tolerance, hold_sec=hold_sec,
             self_tolerance=self_tolerance, eager=eager)
+        issue = visible_tile_issue(header, (), player_id)
+        if issue:
+            raise ProtocolError(issue.message)
         self._accepted: list[Event] = []
         self._sent_mjai = 0
         self._last_event_t: float | None = None
@@ -221,6 +259,9 @@ class LiveSession:
         expanded = expand_riichi_events(new_events, self._accepted)
         candidate = self._accepted + expanded
         try:
+            issue = visible_tile_issue(self.header, candidate, self.player_id)
+            if issue:
+                return self._block(issue.message, [issue])
             mjai = MjaiExporter(self.header).build(candidate)
         except ProtocolError as exc:
             return self._block(f"稳定事件无法导出为合法 mjai：{exc}")

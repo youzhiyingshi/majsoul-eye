@@ -58,6 +58,10 @@ class FrameSignals:
     gap_discard: Event | None = None
     multiple_river_jumps: bool = False
     draw_pending: bool = False
+    motion_pending: bool = False
+    draw_status: str | None = None
+    hand_cache_hit: bool = False
+    pending_river_t: float | None = None
 
 
 class FrameStream:
@@ -73,7 +77,8 @@ class FrameStream:
                                           min_stable_sec=own_min_stable_sec,
                                           fast_draw=fast_draw)
         self.river_tracker = RiverTracker(min_stable_frames=river_min_stable_frames,
-                                          min_stable_sec=river_min_stable_sec)
+                                          min_stable_sec=river_min_stable_sec,
+                                          fast_draw=fast_draw)
         self._field_reader = field_reader
         self._read_field = bool(read_field)
         self._prev_grids = None
@@ -111,6 +116,7 @@ class FrameStream:
                     and float(np.abs(own_sig - cached_sig).mean())
                     <= _OWN_SIG_MAX_MAD):
                 own_obs = cached_obs
+        hand_cache_hit = own_obs is not None
         if own_obs is None:
             own_obs = own_hand.read_own_hand(im, classifier=self.clf,
                                               previous=self._prev_own)
@@ -120,10 +126,12 @@ class FrameStream:
         self._prev_own = own_obs
         grids = river_grid.read_river_grid(im, classifier=self.clf,
                                            previous=self._prev_grids,
-                                           cache=self._river_cache)
+                                           cache=self._river_cache,
+                                           recheck=self.river_tracker.recheck_slots())
         self._prev_grids = grids
         resyncs = getattr(self.river_tracker, "resyncs", [])
         before = len(resyncs)
+        removals_before = len(self.river_tracker.removals)
         river_events = self.river_tracker.update(grids, t=t, frame=frame)
         # 多家同时各新增至少两张连续弃牌，说明一次跨过了完整巡目。
         jumped = {r.seat for r in resyncs[before:]
@@ -155,8 +163,24 @@ class FrameStream:
         if want_field:
             # 尽量让场况读取和当前帧一致；场况坐标要求 1920×1080。
             field_obs = self.field_reader.read(im)
+        status = None
+        if any(ev.kind == "tsumo" and ev.actor == 0 for ev in own_events):
+            status = "confirmed"
+        elif own_obs.drawn is not None:
+            if own_obs.layout_incomplete:
+                status = "layout_incomplete"
+            elif own_obs.low_confidence:
+                status = "low_confidence"
+            elif self.own_tracker.draw_pending:
+                status = "fast_confirm"
+            elif self.own_tracker.waiting_for_draw:
+                status = "normal_confirm"
         return FrameSignals(own=own_obs, grids=grids,
+                            draw_status=status, hand_cache_hit=hand_cache_hit,
+                            pending_river_t=self.river_tracker.pending_discard_time(t),
                             own_events=own_events, river_events=river_events,
                             field=field_obs, t=float(t), frame=int(frame),
                             gap_discard=gap_discard, multiple_river_jumps=len(jumped) >= 2,
-                            draw_pending=self.own_tracker.draw_pending)
+                            draw_pending=self.own_tracker.draw_pending,
+                            motion_pending=(self.river_tracker.pending_riichi_time(t) is not None
+                                            or len(self.river_tracker.removals) > removals_before))

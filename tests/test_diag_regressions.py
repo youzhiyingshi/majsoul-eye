@@ -153,6 +153,50 @@ class DiagRegressionTests(unittest.TestCase):
                 self.assertFalse(result.blocking_issues)
                 self.assertEqual([e.kind for e in result.events], ["tsumo", "dahai", "tsumo"])
 
+    def test_right_four_vs_five(self):
+        for center, label, expected in [(False, "5p", "4p"), (True, "5p", "5p"),
+                                        (False, "5pr", "5pr")]:
+            canvas = Image.new("RGB", (576, 384), (50, 81, 132))
+            cx, cy = map(round, river_grid.slot_center("right", 4, 0))
+            pen = ImageDraw.Draw(canvas)
+            pen.rectangle((cx-32, cy-41, cx+32, cy+41), fill="white")
+            for dx in (-13, 13):
+                for dy in (-18, 18):
+                    x, y = cx+dx, cy+dy
+                    pen.ellipse((x-9, y-9, x+9, y+9), outline="black", width=4)
+            if center:
+                pen.ellipse((cx-8, cy-8, cx+8, cy+8), outline="red", width=4)
+            _, slots = river_grid.read_river_slots(
+                canvas, "right", classifier=lambda im: [(label, .20)], canvas=canvas)
+            self.assertEqual(slots[4].label, expected)
+
+    def test_top_nine_keeps_orientation(self):
+        pic = Image.new("RGB", (78, 88), "white")
+        pen = ImageDraw.Draw(pic)
+        for x in (14, 39, 64):
+            for y in (28, 44, 60):
+                pen.ellipse((x-8, y-7, x+8, y+7), fill="red" if x == 39 else "black")
+        self.assertTrue(river_grid._upright_nine(pic))
+        self.assertFalse(river_grid._upright_nine(pic.rotate(90)))
+        self.assertFalse(river_grid._upright_nine(Image.new("RGB", pic.size, "white")))
+
+    def test_right_discard_after_sideways(self):
+        canvas = Image.new("RGB", (576, 384), (50, 81, 132))
+        pen = ImageDraw.Draw(canvas)
+        for col in range(3):
+            pen.rectangle(river_grid.slot_box("right", col, 2), fill="white")
+        with patch.object(river_grid, "sideways_crop", return_value=None):
+            _, prev = river_grid.read_river_slots(canvas, "right", canvas=canvas,
+                                                  classifier=lambda im: [("C", .96)])
+            prev[12].sideways = True
+            for agreed in (True, False):
+                guesses = iter([[("C", .29), ("1m", .24)], [("1m", .82)],
+                                [("1m" if agreed else "2m", .92)]])
+                _, out = river_grid.read_river_slots(
+                    canvas, "right", canvas=canvas, previous=prev, recheck=14,
+                    classifier=lambda im: next(guesses))
+                self.assertEqual(out[14].label, "1m" if agreed else "C")
+
     def test_top_sideways_four_dots_with_weak_rotated_classifier(self):
         for horizontal in (True, False):
             canvas = Image.new("RGB", (576, 384), (50, 81, 132))

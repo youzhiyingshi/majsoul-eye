@@ -235,6 +235,8 @@ def _log_frame(fs, img, sig, t, frame, cache_info):
             "tracker": _tracker_state(getattr(fs, "own_tracker", None)),
             "own_events": [_event_dict(e) for e in (getattr(sig, "own_events", []) or [])],
             "river_events": [_event_dict(e) for e in (getattr(sig, "river_events", []) or [])],
+            "pending_discard_t": getattr(getattr(fs, "river_tracker", None),
+                                         "pending_discard_time", lambda _: None)(t),
             "river_slots": {
                 seat: [[int(s.order), s.label, round(float(s.score), 3)]
                        for s in slots if s.occupied]
@@ -328,11 +330,9 @@ def _snapshot():
 def _dump_failure(now, issues, context):
     global _DUMP_INDEX
     items = _snapshot()
-    if not items:
-        return None
     # 牌谱可以跳转或切换视角。只标记故障发生时的界面，不丢弃现场，
     # 也不因为滚动窗口中较早的画面而忽略真正的对局问题。
-    replay = sum(_replay_controls_visible(img) for _, img in items[-3:]) >= 2
+    replay = sum(_replay_controls_visible(img) for _, img in items[-3:] if img is not None) >= 2
     context = dict(context, replay_controls_visible=replay)
     _DUMP_INDEX += 1
     kinds = []
@@ -405,12 +405,17 @@ def _dump_if_blocked(session, update, now, where):
         if getattr(session, "_diag_block_dumped", False):
             return
         issues = list(getattr(update, "blocking_issues", []) or [])
+        note = getattr(update, "note", "") or ""
         if not issues:
-            return
-        session._diag_block_dumped = True
-        _dump_failure(now, issues, {"where": where})
+            if not getattr(update, "blocked", False):
+                return
+            from majsoul_eye.state.event_fusion import FusionIssue
+            kind = "event_time_reversal" if "时间倒退" in note else "runtime_blocked"
+            issues = [FusionIssue(kind, note or "会话暂停", t=float(now))]
+        if _dump_failure(now, issues, {"where": where, "note": note}) is not None:
+            session._diag_block_dumped = True
     except Exception:
-        pass
+        _say("[diag] 保存暂停现场失败 " + traceback.format_exc(limit=2))
 
 
 def _patched_advance(self, now, *args, **kwargs):
@@ -429,9 +434,10 @@ def _patched_flush(self):
 
 def _patched_interrupt(self, note, issues=None):
     update = _ORIG_INTERRUPT(self, note, issues)
-    if update.blocking_issues:
-        _dump_if_blocked(self, update, float(update.blocking_issues[0].t),
-                         "LiveSession.interrupt")
+    with _LOCK:
+        last_t = _RING[-1][0]["t"] if _RING else 0.0
+    _dump_if_blocked(self, update, update.blocking_issues[0].t
+                     if update.blocking_issues else last_t, "LiveSession.interrupt")
     return update
 
 
