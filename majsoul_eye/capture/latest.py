@@ -3,6 +3,7 @@ from threading import Condition, Thread
 from time import perf_counter
 
 from PIL import Image, ImageGrab
+from .normalize import FrameNormalizer
 
 
 class Desktop:
@@ -21,7 +22,8 @@ class Desktop:
                 if right <= self.dx.width and bottom <= self.dx.height:
                     arr = self.dx.grab(region=box)
                     if arr is not None and arr.shape == (*size[::-1], 3):
-                        return Image.fromarray(arr), "dxcam"
+                        # Normalize directly from the capture buffer before converting to PIL.
+                        return arr, "dxcam"
             except Exception:
                 self.failed.add("dxcam")
         if "mss" not in self.failed:
@@ -68,6 +70,8 @@ class LatestCapture(Thread):
 
     def run(self):
         desktop = Desktop()
+        window = None
+        normalizer = FrameNormalizer()
         try:
             while not self.stop.is_set():
                 tick = start = perf_counter()
@@ -81,6 +85,15 @@ class LatestCapture(Thread):
                         if size == self.size:
                             start = perf_counter()
                             img, backend = desktop.grab(box)
+                            if size == (1920, 1080):
+                                # Moving the same window does not change its calibration.
+                                key = getattr(win, "hwnd", None)
+                                if key != window:
+                                    window = key
+                                    normalizer = FrameNormalizer()
+                                img = normalizer.apply(img, start)
+                            elif backend == "dxcam":
+                                img = Image.fromarray(img)
                 except Exception as exc:
                     error = str(exc) or type(exc).__name__
                 end = perf_counter()
